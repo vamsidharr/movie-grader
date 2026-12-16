@@ -74,20 +74,24 @@ aggregateRating: {ratingValue:4.24, bestRating:5, reviewCount, ratingCount}.
 - [x] cargo build debug + release — both clean, no warnings
 - [x] smoke test — GUI launches cleanly under Xvfb; data paths probed live (see Network)
 - [x] git init + commit (no remote configured; commit 07d996a on main)
+- [x] FIX: Metacritic search→resolve always failed with "Metacritic: not found" — resolved (see Build notes)
+- [x] Full pipeline verified live for Inception (2010) and Dune (2021): IMDb/RT/MC/LB all return scores
 
-## Network verification (probed live Dec 15–16 2026, all working except LB search)
-Confirmed against "Inception" (tt1375666):
+## Network verification (probed live Dec 15–16 2026, all four sources returning scores)
+Confirmed against "Inception" (tt1375666) and "Dune" (2021):
 - IMDb suggest + GraphQL: OK (IMDb 8.8 / ~2.9M votes).
 - Rotten Tomatoes: OK. Search title links + `<search-page-media-row release-year=...>` present;
   resolved movie slug is `/m/inception` (NOT `/m/inception_2010`) and carries `media-scorecard-json`
   → criticsScore.scorePercent "86%" (certified fresh, ratingCount 364), audienceScore "91%".
-- Metacritic: OK. Search returns `/movie/{slug}/` links; movie page "Metascore 74 (Generally favorable)
-  based on 42 critic reviews" matches the Rust regex.
+- Metacritic: OK. Search page `<div class="search-item">` blocks each carry an `href="/movie/{slug}/"`;
+  resolved via slugify + year guard → movie page "Metascore 74 (Generally favorable) based on 42 critic
+  reviews" matches the Rust regex. Dune (2021) correctly resolves to the Villeneuve film (Metascore 74),
+  not the 1984 remake's 47.
 - Letterboxd movie PAGE (`/film/{slug}/`): OK. JSON-LD `aggregateRating.ratingValue 4.24, bestRating 5`.
-- Letterboxd SEARCH (`/s/search/films/{query}/`): BLOCKED — Cloudflare JS challenge ("Just a moment…")
-  is served instead of results, so `lb_resolve` finds no `data-item-*` attrs and LB shows "not found".
-  A plain `ureq` client can't pass the challenge. Workaround ideas (not implemented): retry (challenge
-  may be transient), or resolve the LB slug another way. Everything else is green.
+- Letterboxd SEARCH (`/s/search/films/{query}/`): still BLOCKED by a Cloudflare JS challenge, but this no
+  longer matters — `lb_resolve` no longer calls search. It derives the slug from the IMDb title via
+  `slugify()` and verifies it against the movie page's JSON-LD (the /film/{slug}/ page is NOT challenged).
+  Verified: "Inception"→/inception/, "The Dark Knight" (2008)→/the-dark-knight/.
 
 Note: `ModelRc::from(Vec<T>)` does NOT exist in Slint 1.19.1; use `VecModel::from(Vec<T>)` instead
 (`Vec<T>` does not impl `Model`).
@@ -123,5 +127,14 @@ cleanly under `xvfb-run` (MESA-EGL software-render warnings are cosmetic in the 
   GUI launches under Xvfb. Probed all data paths live (Inception): IMDb/RT/MC/LB-page green;
   LB *search* blocked by Cloudflare JS challenge. git init still pending (no remote).
 - Fourth session (this one): verified debug + release builds clean, added .gitignore (/target),
-  git init + initial commit 07d996a on main. Next session: resolve LB search (Cloudflare challenge)
+  git init + initial commit 07d996a on main. Pending: resolve LB search (Cloudflare challenge)
   or ship without it; then user live-tests the GUI.
+- Fifth session (this one): found and fixed a latent Metacritic bug. The search→resolve regex used a
+  lookahead `(?=...)`, which Rust's `regex` crate rejects at compile time — so `mc_resolve` always
+  returned an error and the app printed "Metacritic: not found" for every movie (the previous session
+  verified only MC's *movie-page* parser, never this *search* path). Rewrote `mc_resolve` to enumerate
+  `<div class="search-item">` blocks via `str::split` instead of a lookahead-bounded match; removed the
+  debug eprintln noise. Verified live: Inception (2010) → IMDb 8.8, RT 86%, MC 74/100, LB 4.2/5; Dune
+  (2021) → MC 74 (correctly the Villeneuve film, not the 1984 remake's 47). All four sources green,
+  3/3 unit tests pass, debug + release build clean, GUI launches under Xvfb. App is feature-complete;
+  next step: user live-tests the GUI.

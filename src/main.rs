@@ -200,39 +200,30 @@ fn rt_scores(page_url: &str) -> Result<RtScores, String> {
 fn mc_resolve(query: &str, year: &str) -> Result<Option<String>, String> {
     let url = format!("https://www.metacritic.com/search/{}/", urlencoding(query));
     let body = get(&url)?;
-    eprintln!("[mc-debug] url={url} body_len={} has_search_item={} has_movie_href={} has_main={}",
-        body.len(), body.contains("search-item"), body.contains("/movie/"), body.contains("</main>"));
-    eprintln!("[mc-debug] first200: {:?}", &body.chars().take(200).collect::<String>());
-    eprintln!("[mc-debug] exact 'href=\"/movie/' present: {}", body.contains("href=\"/movie/"));
-    if let Some(pos) = body.find("movie") {
-        let start = pos.saturating_sub(60);
-        let end = (pos + 80).min(body.len());
-        eprintln!("[mc-debug] first 'movie' context: {:?}", body.get(start..end).unwrap_or(""));
-    }
-    let n_blocks = body.matches("<div class=\"search-item\"").count();
-    eprintln!("[mc-debug] raw search-item count: {n_blocks}");
-    let item_re = regex::Regex::new(r#"(?s)<div class="search-item"(.*?)(?=<div class="search-item"|</main>)"#)
+    // Search results are <div class="search-item"> blocks, each containing a
+    // movie link `href="/movie/{slug}/"`. Rust's regex crate doesn't support
+    // lookaround, so enumerate blocks by splitting on the opening tag (each
+    // fragment is the content of one search item) rather than a lookahead
+    // bounded match.
+    let href_re = regex::Regex::new("href=\"(/movie/[^\"]+)\"")
         .map_err(|e| e.to_string())?;
-    let href_re = regex::Regex::new(r#"href="(/movie/[^"]+)""#).map_err(|e| e.to_string())?;
-    let mut block_i = 0;
-    for block in item_re.captures_iter(&body).filter_map(|c| c.get(1)) {
-        let text = block.as_str();
-        let href = match href_re.captures(text).and_then(|c| c.get(1)) {
-            Some(m) => m.as_str().to_string(),
-            None => continue, // not a movie
+    const SEARCH_ITEM_OPEN: &str = "<div class=\"search-item\"";
+    for block in body.split(SEARCH_ITEM_OPEN).skip(1) {
+        let Some(m) = href_re.captures(block) else {
+            continue; // not a movie (game/tv items have no /movie/ href)
         };
-        let year_ok = year.is_empty() || text.contains(year);
-        eprintln!("[mc-block {block_i}] href={href} year_ok={year_ok}");
-        block_i += 1;
-        if !year_ok {
-            continue;
+        let slug = m.get(1).unwrap().as_str();
+        let year_ok = year.is_empty() || block.contains(year);
+        if year_ok {
+            return Ok(Some(format!("https://www.metacritic.com{slug}")));
         }
-        return Ok(Some(format!("https://www.metacritic.com{href}")));
     }
-    eprintln!("[mc-debug] loop finished, {} blocks had movie hrefs", block_i);
-    // Fallback: first movie link regardless of year
-    if let Some(m) = href_re.captures(&body).and_then(|c| c.get(1)) {
-        return Ok(Some(format!("https://www.metacritic.com{}", m.as_str())));
+    // Fallback: first movie link regardless of year.
+    if let Some(m) = href_re.captures(&body) {
+        return Ok(Some(format!(
+            "https://www.metacritic.com{}",
+            m.get(1).unwrap().as_str()
+        )));
     }
     Ok(None)
 }
