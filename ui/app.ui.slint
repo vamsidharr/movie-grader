@@ -1,0 +1,209 @@
+import { Button, LineEdit, VerticalBox, HorizontalBox, Palette, ListView } from "std-widgets.slint";
+
+export struct Candidate {
+    id: string,
+    title: string,
+    year: string,
+    actors: string,
+}
+
+export component AppWindow inherits Window {
+    title: "Movie Grader";
+    preferred-width: 960px;
+    preferred-height: 640px;
+    background: Palette.background;
+
+    callback search(string);
+    callback pick-candidate(int);
+    callback quit();
+
+    in property <[Candidate]> candidates;
+    in-out property <string> query-text;
+    in property <int> selected-index: -1;
+
+    // Detail pane fields
+    in property <string> movie-title;
+    in property <string> movie-year;
+    in property <string> imdb-score;
+    in property <string> imdb-detail;
+    in property <string> rt-score;
+    in property <string> rt-detail;
+    in property <string> mc-score;
+    in property <string> mc-detail;
+    in property <string> lb-score;
+    in property <string> lb-detail;
+    in-out property <string> status-text;
+    in property <bool> loading: false;
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Quit";
+                shortcut: @keys(Control + Q);
+                activated => { root.quit(); }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "About";
+                activated => { root.status-text = "Movie Grader — aggregates IMDb, Rotten Tomatoes, Metacritic and Letterboxd ratings."; }
+            }
+        }
+    }
+
+    VerticalBox {
+        padding: 12px;
+        spacing: 10px;
+
+        // Search row
+        HorizontalBox {
+            spacing: 8px;
+            LineEdit {
+                placeholder-text: "Search for a movie...";
+                text <=> root.query-text;
+                horizontal-stretch: 1;
+                accepted => { root.search(root.query-text); }
+            }
+            Button {
+                text: "Search";
+                enabled: !root.loading;
+                clicked => { root.search(root.query-text); }
+            }
+        }
+
+        HorizontalBox {
+            spacing: 12px;
+
+            // Candidates list (left)
+            VerticalBox {
+                horizontal-stretch: 2;
+                Text {
+                    text: root.loading ? "Searching..." : "Results";
+                    color: Palette.alternate-foreground;
+                    font-weight: 700;
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for cand[idx] in root.candidates : Rectangle {
+                        height: 56px;
+                        width: 100%;
+                        background: idx == root.selected-index ? Palette.selection-background : transparent;
+                        border-radius: 6px;
+
+                        TouchArea {
+                            clicked => { root.pick-candidate(idx); }
+                        }
+
+                        VerticalBox {
+                            padding: 6px;
+                            spacing: 2px;
+                            Text {
+                                text: cand.title + (cand.year != "" ? " (" + cand.year + ")" : "");
+                                color: idx == root.selected-index ? Palette.selection-foreground : Palette.foreground;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: cand.actors;
+                                color: Palette.alternate-foreground;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Detail pane (right)
+            VerticalBox {
+                horizontal-stretch: 3;
+                spacing: 8px;
+
+                Text {
+                    text: root.movie-title != "" ? root.movie-title + (root.movie-year != "" ? " (" + root.movie-year + ")" : "") : "Select a movie to see ratings";
+                    font-size: 20px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                GridLayout {
+                    padding: 0px;
+                    spacing: 8px;
+
+                    // IMDb
+                    Rectangle {
+                        background: Palette.background;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        height: 110px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: "IMDb"; color: Palette.alternate-foreground; font-size: 12px; }
+                            Text { text: root.imdb-score; font-size: 26px; font-weight: 700; color: #f5c518; }
+                            Text { text: root.imdb-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                    // Rotten Tomatoes
+                    Rectangle {
+                        background: Palette.background;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        height: 110px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: "Rotten Tomatoes"; color: Palette.alternate-foreground; font-size: 12px; }
+                            Text { text: root.rt-score; font-size: 26px; font-weight: 700; color: #fa320a; }
+                            Text { text: root.rt-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                    // Metacritic
+                    Rectangle {
+                        background: Palette.background;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        height: 110px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: "Metacritic"; color: Palette.alternate-foreground; font-size: 12px; }
+                            Text { text: root.mc-score; font-size: 26px; font-weight: 700; color: #4caf50; }
+                            Text { text: root.mc-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                    // Letterboxd
+                    Rectangle {
+                        background: Palette.background;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        height: 110px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: "Letterboxd"; color: Palette.alternate-foreground; font-size: 12px; }
+                            Text { text: root.lb-score; font-size: 26px; font-weight: 700; color: #00c030; }
+                            Text { text: root.lb-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                }
+
+                Text {
+                    text: root.status-text;
+                    color: Palette.alternate-foreground;
+                    font-size: 11px;
+                }
+            }
+        }
+    }
+}
