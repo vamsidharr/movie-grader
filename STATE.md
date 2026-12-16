@@ -73,7 +73,7 @@ aggregateRating: {ratingValue:4.24, bestRating:5, reviewCount, ratingCount}.
 - [x] FIX: Send/threading compile errors — resolved (see Build notes)
 - [x] cargo build debug + release — both clean, no warnings
 - [x] smoke test — GUI launches cleanly under Xvfb; data paths probed live (see Network)
-- [ ] git init + commit (no remote configured)
+- [x] git init + commit (no remote configured; commit 07d996a on main)
 
 ## Network verification (probed live Dec 15–16 2026, all working except LB search)
 Confirmed against "Inception" (tt1375666):
@@ -122,3 +122,6 @@ cleanly under `xvfb-run` (MESA-EGL software-render warnings are cosmetic in the 
   worker, no strong-handle capture), fixed E0277/E0382/E0505, both debug + release build clean,
   GUI launches under Xvfb. Probed all data paths live (Inception): IMDb/RT/MC/LB-page green;
   LB *search* blocked by Cloudflare JS challenge. git init still pending (no remote).
+- Fourth session (this one): verified debug + release builds clean, added .gitignore (/target),
+  git init + initial commit 07d996a on main. Next session: resolve LB search (Cloudflare challenge)
+  or ship without it; then user live-tests the GUI.
