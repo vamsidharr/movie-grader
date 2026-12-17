@@ -46,7 +46,31 @@ Streaming availability defaults to the US region. Set `TMDB_WATCH_REGION` to ano
 
 The GUI uses Slint 1.19.1 and the native winit backend.
 
+## Install on Linux
+
+The installer builds the release binary and installs it with a desktop entry and icon. It installs per-user by default and does not require root:
+
+```sh
+./install.sh
+```
+
+System-wide installation:
+
+```sh
+sudo ./install.sh --prefix /usr/local
+```
+
+Uninstall:
+
+```sh
+./install.sh --uninstall
+```
+
+Use the same `--prefix` during uninstall if it was changed during installation.
+
 ## Build and run
+
+To build and run without installing:
 
 ```sh
 git clone https://github.com/vamsidharr/movie-grader.git
