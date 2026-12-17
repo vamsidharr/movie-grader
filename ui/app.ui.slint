@@ -1,27 +1,110 @@
-import { Button, LineEdit, VerticalBox, HorizontalBox, Palette, ListView } from "std-widgets.slint";
+import { Button, LineEdit, VerticalBox, HorizontalBox, Palette, ListView, ComboBox, ScrollView, Slider } from "std-widgets.slint";
 
 export struct Candidate {
     id: string,
     title: string,
     year: string,
     actors: string,
+    // "movie"/"tvSeries"/"tvMiniSeries" for IMDb results, "person" for TMDB results.
+    media_type: string,
+}
+
+export struct CreditPerson {
+    name: string,
+    character: string,
+    tmdb_id: string,
+}
+
+export struct FilmographyItem {
+    title: string,
+    detail: string,
+    tmdb_id: string,
+    media_type: string,
+}
+
+export struct GalleryImage {
+    source: image,
+    caption: string,
+}
+
+component ScoreCard inherits Rectangle {
+    in property <string> title;
+    in property <string> score;
+    in property <string> detail;
+    in property <color> score-color: Palette.foreground;
+    in property <float> font-scale: 1.0;
+
+    background: Palette.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Palette.border;
+    height: 110px * root.font-scale;
+
+    VerticalBox {
+        padding: 10px;
+        spacing: 4px;
+        Text { text: root.title; color: Palette.alternate-foreground; font-size: 12px * root.font-scale; }
+        Text { text: root.score; color: root.score-color; font-size: 26px * root.font-scale; font-weight: 700; }
+        Text { text: root.detail; color: Palette.alternate-foreground; font-size: 11px * root.font-scale; overflow: elide; }
+    }
+}
+
+component StaticSeparator inherits Rectangle {
+    in property <float> font-scale: 1.0;
+
+    height: 8px * root.font-scale;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 2px;
+        y: 3px * root.font-scale;
+        background: Palette.selection-background;
+    }
 }
 
 export component AppWindow inherits Window {
     title: "Movie Grader";
-    preferred-width: 960px;
-    preferred-height: 640px;
+    icon: @image-url("assets/app-icon.svg");
+    preferred-width: 1080px;
+    preferred-height: 720px;
+    max-width: 20000px;
+    max-height: 20000px;
     background: Palette.background;
+    default-font-size: 12px * root.font-scale;
 
-    callback search(string);
+    callback search(string, string);
+    callback top-list(string, string);
     callback pick-candidate(int);
+    callback click-person(string, string);
+    callback click-credit(string, string);
+    callback go-back();
+    callback save-tmdb-key(string);
+    callback clear-tmdb-key();
+    callback increase-font();
+    callback decrease-font();
+    callback reset-font();
     callback quit();
 
     in property <[Candidate]> candidates;
+    in property <[CreditPerson]> director-entries;
+    in property <[CreditPerson]> cast-entries;
+    in property <[FilmographyItem]> filmography-entries;
+    in property <[GalleryImage]> gallery-images;
+    in property <[string]> search-options: ["Movie", "TV", "Person"];
     in-out property <string> query-text;
     in property <int> selected-index: -1;
+    in-out property <string> search-mode: "movie";
+    in-out property <string> results-title: "Results";
+    in-out property <string> detail-mode: "title";
+    in-out property <bool> can-go-back: false;
+    in-out property <image> preview-image;
+    in-out property <string> preview-caption;
+    in-out property <float> font-scale: 1.5;
+    in-out property <string> font-scale-label: "150%";
+    in-out property <length> left-panel-width: 360px;
+    in-out property <float> gallery-height-scale: 0.30;
 
-    // Detail pane fields
     in property <string> movie-title;
     in property <string> movie-year;
     in property <string> imdb-score;
@@ -33,6 +116,12 @@ export component AppWindow inherits Window {
     in property <string> lb-score;
     in property <string> lb-detail;
     in-out property <string> status-text;
+    in-out property <string> filmography;
+    in-out property <string> summary;
+    in-out property <string> streaming-platforms;
+    in-out property <string> tmdb-key-input;
+    in-out property <string> tmdb-settings-status;
+    in-out property <bool> tmdb-configured: false;
     in property <bool> loading: false;
 
     MenuBar {
@@ -45,10 +134,165 @@ export component AppWindow inherits Window {
             }
         }
         Menu {
+            title: "View";
+            MenuItem {
+                title: "Increase Font Size";
+                shortcut: @keys(Control + "+");
+                activated => { root.increase-font(); }
+            }
+            MenuItem {
+                title: "Decrease Font Size";
+                shortcut: @keys(Control + "-");
+                activated => { root.decrease-font(); }
+            }
+            MenuItem {
+                title: "Reset Font Size";
+                shortcut: @keys(Control + "0");
+                activated => { root.reset-font(); }
+            }
+        }
+        Menu {
+            title: "Top Lists";
+            Menu {
+                title: "Movies";
+                MenuItem { title: "Popular"; activated => { root.top-list("movie", "Popular"); } }
+                MenuItem { title: "Overall"; activated => { root.top-list("movie", ""); } }
+                MenuItem { title: "Comedy"; activated => { root.top-list("movie", "Comedy"); } }
+                MenuItem { title: "Action"; activated => { root.top-list("movie", "Action"); } }
+                MenuItem { title: "Animation"; activated => { root.top-list("movie", "Animation"); } }
+                MenuItem { title: "Horror"; activated => { root.top-list("movie", "Horror"); } }
+            }
+            Menu {
+                title: "TV Shows";
+                MenuItem { title: "Popular"; activated => { root.top-list("tv", "Popular"); } }
+                MenuItem { title: "Overall"; activated => { root.top-list("tv", ""); } }
+                MenuItem { title: "Comedy"; activated => { root.top-list("tv", "Comedy"); } }
+                MenuItem { title: "Action"; activated => { root.top-list("tv", "Action"); } }
+                MenuItem { title: "Animation"; activated => { root.top-list("tv", "Animation"); } }
+                MenuItem { title: "Horror"; activated => { root.top-list("tv", "Horror"); } }
+            }
+        }
+        Menu {
             title: "Help";
             MenuItem {
+                title: "TMDB Settings…";
+                activated => {
+                    root.tmdb-key-input = "";
+                    root.tmdb-settings-status = "";
+                    tmdb-settings.show();
+                }
+            }
+            MenuItem {
                 title: "About";
-                activated => { root.status-text = "Movie Grader — aggregates IMDb, Rotten Tomatoes, Metacritic and Letterboxd ratings."; }
+                activated => {
+                    root.status-text = "Movie Grader — aggregates IMDb, Rotten Tomatoes, Metacritic and Letterboxd ratings.";
+                }
+            }
+        }
+    }
+
+    image-preview := PopupWindow {
+        width: min(980px, root.width - 40px);
+        height: min(680px, root.height - 40px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+
+            VerticalBox {
+                padding: 10px;
+                spacing: 8px;
+
+                Image {
+                    source: root.preview-image;
+                    image-fit: contain;
+                    vertical-stretch: 1;
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    Text {
+                        text: root.preview-caption;
+                        color: Palette.alternate-foreground;
+                        font-size: 12px * root.font-scale;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Close";
+                        clicked => { image-preview.close(); }
+                    }
+                }
+            }
+        }
+    }
+
+    tmdb-settings := PopupWindow {
+        width: 460px;
+        height: 280px;
+        close-policy: PopupClosePolicy.no-auto-close;
+
+        Rectangle {
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+
+            VerticalBox {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: "TMDB Settings";
+                    font-size: 18px * root.font-scale;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.tmdb-configured
+                        ? "A TMDB credential is saved in the system keyring."
+                        : "No TMDB credential is saved.";
+                    color: Palette.alternate-foreground;
+                    font-size: 12px * root.font-scale;
+                }
+                Text {
+                    text: "Paste a TMDB v3 API key or v4 read access token. It is stored in your desktop keyring, not in this app's files.";
+                    color: Palette.alternate-foreground;
+                    font-size: 12px * root.font-scale;
+                    wrap: word-wrap;
+                }
+                LineEdit {
+                    placeholder-text: "TMDB API key or read access token";
+                    input-type: password;
+                    text <=> root.tmdb-key-input;
+                    accepted => { root.save-tmdb-key(root.tmdb-key-input); }
+                }
+                Text {
+                    visible: root.tmdb-settings-status != "";
+                    text: root.tmdb-settings-status;
+                    color: Palette.alternate-foreground;
+                    font-size: 11px * root.font-scale;
+                    wrap: word-wrap;
+                }
+                HorizontalBox {
+                    spacing: 8px;
+
+                    Button {
+                        text: "Save";
+                        enabled: root.tmdb-key-input != "";
+                        clicked => { root.save-tmdb-key(root.tmdb-key-input); }
+                    }
+                    Button {
+                        text: "Remove saved credential";
+                        enabled: root.tmdb-configured;
+                        clicked => { root.clear-tmdb-key(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "Close";
+                        clicked => { tmdb-settings.close(); }
+                    }
+                }
             }
         }
     }
@@ -57,37 +301,68 @@ export component AppWindow inherits Window {
         padding: 12px;
         spacing: 10px;
 
-        // Search row
         HorizontalBox {
             spacing: 8px;
+
+            ComboBox {
+                width: 108px * root.font-scale;
+                model: root.search-options;
+                current-value: root.search-mode == "person" ? "Person" : (root.search-mode == "tv" ? "TV" : "Movie");
+                selected(current-value) => {
+                    root.search-mode = current-value == "Person" ? "person" : (current-value == "TV" ? "tv" : "movie");
+                }
+            }
+
             LineEdit {
-                placeholder-text: "Search for a movie...";
+                placeholder-text: "Search for a movie, show or person…";
                 text <=> root.query-text;
                 horizontal-stretch: 1;
-                accepted => { root.search(root.query-text); }
+                accepted => { root.search(root.query-text, root.search-mode); }
             }
+
             Button {
+                width: 84px * root.font-scale;
                 text: "Search";
                 enabled: !root.loading;
-                clicked => { root.search(root.query-text); }
+                clicked => { root.search(root.query-text, root.search-mode); }
             }
         }
 
-        HorizontalBox {
-            spacing: 12px;
+        app-content-scroll := ScrollView {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            content-width: app-content-scroll.width;
+            content-height: max(app-content-scroll.height, content-row.preferred-height);
 
-            // Candidates list (left)
+            content-row := HorizontalBox {
+                width: app-content-scroll.width;
+                height: max(app-content-scroll.height, content-row.preferred-height);
+                spacing: 0px;
+                vertical-stretch: 1;
+                horizontal-stretch: 1;
+
             VerticalBox {
-                horizontal-stretch: 2;
-                Text {
-                    text: root.loading ? "Searching..." : "Results";
-                    color: Palette.alternate-foreground;
-                    font-weight: 700;
+                width: max(240px, root.left-panel-width);
+                spacing: 4px;
+                vertical-stretch: 1;
+
+                HorizontalBox {
+                    spacing: 6px;
+
+                    Text {
+                        text: root.loading ? "Searching…" : root.results-title;
+                        color: Palette.alternate-foreground;
+                        font-weight: 700;
+                        horizontal-stretch: 1;
+                    }
+
                 }
+
                 ListView {
+                    min-height: 180px;
                     vertical-stretch: 1;
                     for cand[idx] in root.candidates : Rectangle {
-                        height: 56px;
+                        height: 56px * root.font-scale;
                         width: 100%;
                         background: idx == root.selected-index ? Palette.selection-background : transparent;
                         border-radius: 6px;
@@ -100,7 +375,10 @@ export component AppWindow inherits Window {
                             padding: 6px;
                             spacing: 2px;
                             Text {
-                                text: cand.title + (cand.year != "" ? " (" + cand.year + ")" : "");
+                                text: cand.media_type == "person"
+                                    ? cand.title
+                                    : (cand.title + (cand.year != "" ? (" (" + cand.year + ")") : "")
+                                       + (cand.media_type == "tvSeries" || cand.media_type == "tvMiniSeries" ? " · TV" : ""));
                                 color: idx == root.selected-index ? Palette.selection-foreground : Palette.foreground;
                                 font-weight: 700;
                                 overflow: elide;
@@ -108,7 +386,7 @@ export component AppWindow inherits Window {
                             Text {
                                 text: cand.actors;
                                 color: Palette.alternate-foreground;
-                                font-size: 11px;
+                                font-size: 11px * root.font-scale;
                                 overflow: elide;
                             }
                         }
@@ -116,94 +394,359 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Detail pane (right)
+            Rectangle {
+                width: 12px;
+                vertical-stretch: 1;
+                background: transparent;
+
+                Rectangle {
+                    x: 5px;
+                    width: 1px;
+                    height: 100%;
+                    background: Palette.selection-background;
+                }
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: ew-resize;
+                    moved => {
+                        if (self.pressed) {
+                            root.left-panel-width = max(240px, min(
+                                content-row.width - 320px,
+                                root.left-panel-width + self.mouse-x - self.pressed-x
+                            ));
+                        }
+                    }
+                }
+            }
+
             VerticalBox {
-                horizontal-stretch: 3;
-                spacing: 8px;
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                VerticalBox {
+                    spacing: 2px;
+
+                    HorizontalBox {
+                        spacing: 6px;
+
+                        Button {
+                            width: 76px * root.font-scale;
+                            text: "← Back";
+                            enabled: root.can-go-back;
+                            clicked => { root.go-back(); }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        Button {
+                            width: 40px * root.font-scale;
+                            text: "-";
+                            clicked => { root.decrease-font(); }
+                        }
+                        Button {
+                            width: 40px * root.font-scale;
+                            text: "+";
+                            clicked => { root.increase-font(); }
+                        }
+                        Button {
+                            width: 62px * root.font-scale;
+                            text: root.font-scale-label;
+                            clicked => { root.reset-font(); }
+                        }
+                    }
+
+                    Text {
+                        text: root.movie-title != ""
+                            ? root.movie-title + (root.movie-year != "" ? " (" + root.movie-year + ")" : "")
+                            : "Select a movie to see ratings";
+                        font-size: 18px * root.font-scale;
+                        font-weight: 700;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                VerticalBox {
+                    visible: root.gallery-images.length > 0;
+                    spacing: 0px;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "Gallery";
+                            color: Palette.alternate-foreground;
+                            font-size: 12px * root.font-scale;
+                            height: 20px * root.font-scale;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Slider {
+                            width: 160px * root.font-scale;
+                            minimum: 0;
+                            maximum: 1;
+                            step: 0.05;
+                            value <=> root.gallery-height-scale;
+                        }
+                    }
+                    gallery-strip := Flickable {
+                        width: 100%;
+                        height: (96px + root.gallery-height-scale * 176px) * root.font-scale;
+                        content-width: root.gallery-images.length
+                            * (max(180px * root.font-scale, min(320px * root.font-scale, gallery-strip.width / 3))
+                               + 6px * root.font-scale);
+                        content-height: gallery-strip.height;
+
+                        HorizontalBox {
+                            width: root.gallery-images.length
+                                * (max(180px * root.font-scale, min(320px * root.font-scale, gallery-strip.width / 3))
+                                   + 6px * root.font-scale);
+                            height: gallery-strip.height;
+                            spacing: 6px * root.font-scale;
+                            padding: 0px;
+
+                            for image in root.gallery-images : Rectangle {
+                                width: max(180px * root.font-scale, min(320px * root.font-scale, gallery-strip.width / 3));
+                                height: gallery-strip.height;
+                                border-radius: 6px;
+                                background: Palette.background;
+                                border-width: 1px;
+                                border-color: Palette.border;
+
+                                TouchArea {
+                                    clicked => {
+                                        root.preview-image = image.source;
+                                        root.preview-caption = image.caption;
+                                        image-preview.show();
+                                    }
+                                }
+
+                                Image {
+                                    source: image.source;
+                                    width: 100%;
+                                    height: 100%;
+                                    image-fit: contain;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Text {
-                    text: root.movie-title != "" ? root.movie-title + (root.movie-year != "" ? " (" + root.movie-year + ")" : "") : "Select a movie to see ratings";
-                    font-size: 20px;
-                    font-weight: 700;
-                    overflow: elide;
+                    visible: root.movie-title != ""
+                        && root.gallery-images.length == 0
+                        && !root.tmdb-configured;
+                    text: "Gallery requires a TMDB credential. Add one under Help > TMDB Settings.";
+                    color: Palette.alternate-foreground;
+                    font-size: 11px * root.font-scale;
+                    wrap: word-wrap;
+                }
+
+                StaticSeparator {
+                    visible: root.gallery-images.length > 0 && root.summary != "";
+                    width: 100%;
+                    font-scale: root.font-scale;
+                }
+
+                summary-scroll := ScrollView {
+                    visible: root.summary != "";
+                    width: 100%;
+                    min-height: root.detail-mode == "person" ? 198px * root.font-scale : 90px * root.font-scale;
+                    preferred-height: root.detail-mode == "person" ? 198px * root.font-scale : 90px * root.font-scale;
+                    max-height: root.detail-mode == "person" ? 198px * root.font-scale : 90px * root.font-scale;
+
+                    VerticalBox {
+                        width: summary-scroll.width;
+                        padding: 0px;
+                        spacing: 0px;
+
+                        Text {
+                            text: root.detail-mode == "person" ? "Bio" : "Description";
+                            color: Palette.alternate-foreground;
+                            font-size: 12px * root.font-scale;
+                            font-weight: 700;
+                            height: 18px * root.font-scale;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            width: summary-scroll.width;
+                            text: root.summary;
+                            color: Palette.foreground;
+                            font-size: 12px * root.font-scale;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                StaticSeparator {
+                    visible: root.summary != "";
+                    width: 100%;
+                    font-scale: root.font-scale;
+                }
+
+                VerticalBox {
+                    visible: root.detail-mode == "person" && root.filmography-entries.length > 0;
+                    spacing: 2px;
+                    min-height: 0px;
+                    preferred-height: 0px;
+                    vertical-stretch: root.detail-mode == "person" && root.filmography-entries.length > 0 ? 1000 : 0;
+
+                    Text {
+                        text: root.filmography;
+                        color: Palette.foreground;
+                        font-size: 13px * root.font-scale;
+                        font-weight: 700;
+                    }
+                    ListView {
+                        width: 100%;
+                        min-height: root.detail-mode == "person" && root.filmography-entries.length > 0
+                            ? 48px * root.font-scale
+                            : 0px;
+                        preferred-height: 0px;
+                        vertical-stretch: root.detail-mode == "person" && root.filmography-entries.length > 0 ? 1000 : 0;
+                        for entry in root.filmography-entries : Rectangle {
+                            height: 48px * root.font-scale;
+                            width: 100%;
+                            border-radius: 4px;
+                            background: Palette.background;
+
+                            TouchArea {
+                                clicked => {
+                                    root.click-credit(entry.tmdb_id, entry.media_type);
+                                }
+                            }
+
+                            VerticalBox {
+                                padding: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: entry.title;
+                                    color: Palette.foreground;
+                                    font-size: 12px * root.font-scale;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: entry.detail;
+                                    color: Palette.alternate-foreground;
+                                    font-size: 11px * root.font-scale;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 GridLayout {
-                    padding: 0px;
+                    visible: root.detail-mode != "person";
+                    min-height: root.detail-mode != "person" ? 110px * root.font-scale : 0px;
+                    preferred-height: root.detail-mode != "person" ? 110px * root.font-scale : 0px;
+                    max-height: root.detail-mode != "person" ? 110px * root.font-scale : 0px;
                     spacing: 8px;
-
-                    // IMDb
-                    Rectangle {
-                        background: Palette.background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        height: 110px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "IMDb"; color: Palette.alternate-foreground; font-size: 12px; }
-                            Text { text: root.imdb-score; font-size: 26px; font-weight: 700; color: #f5c518; }
-                            Text { text: root.imdb-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
-                        }
-                    }
-                    // Rotten Tomatoes
-                    Rectangle {
-                        background: Palette.background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        height: 110px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "Rotten Tomatoes"; color: Palette.alternate-foreground; font-size: 12px; }
-                            Text { text: root.rt-score; font-size: 26px; font-weight: 700; color: #fa320a; }
-                            Text { text: root.rt-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
-                        }
-                    }
-                    // Metacritic
-                    Rectangle {
-                        background: Palette.background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        height: 110px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "Metacritic"; color: Palette.alternate-foreground; font-size: 12px; }
-                            Text { text: root.mc-score; font-size: 26px; font-weight: 700; color: #4caf50; }
-                            Text { text: root.mc-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
-                        }
-                    }
-                    // Letterboxd
-                    Rectangle {
-                        background: Palette.background;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        height: 110px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "Letterboxd"; color: Palette.alternate-foreground; font-size: 12px; }
-                            Text { text: root.lb-score; font-size: 26px; font-weight: 700; color: #00c030; }
-                            Text { text: root.lb-detail; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
-                        }
-                    }
+                    ScoreCard { title: "IMDb"; score: root.imdb-score; detail: root.imdb-detail; score-color: #f5c518; font-scale: root.font-scale; }
+                    ScoreCard { title: "Rotten Tomatoes"; score: root.rt-score; detail: root.rt-detail; score-color: #fa320a; font-scale: root.font-scale; }
+                    ScoreCard { title: "Metacritic"; score: root.mc-score; detail: root.mc-detail; score-color: #4caf50; font-scale: root.font-scale; }
+                    ScoreCard { title: "Letterboxd"; score: root.lb-score; detail: root.lb-detail; score-color: #00c030; font-scale: root.font-scale; }
                 }
 
                 Rectangle {
-                    vertical-stretch: 1;
+                    visible: root.detail-mode != "person";
+                    height: 1px;
+                    width: 100%;
+                    background: Palette.selection-background;
+                }
+
+                VerticalBox {
+                    visible: root.detail-mode != "person" && root.streaming-platforms != "";
+                    spacing: 2px;
+
+                    Text {
+                        text: "Streaming platforms";
+                        color: Palette.alternate-foreground;
+                        font-size: 12px * root.font-scale;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.streaming-platforms;
+                        color: Palette.foreground;
+                        font-size: 11px * root.font-scale;
+                        wrap: word-wrap;
+                        width: 100%;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                VerticalBox {
+                    visible: root.detail-mode != "person"
+                        && (root.director-entries.length > 0 || root.cast-entries.length > 0);
+                    spacing: 1px;
+                    min-height: 0px;
+                    preferred-height: 0px;
+                    vertical-stretch: root.detail-mode != "person"
+                            && (root.director-entries.length > 0 || root.cast-entries.length > 0) ? 1000 : 0;
+
+                    Text {
+                        visible: root.director-entries.length > 0;
+                        text: "Director";
+                        color: Palette.alternate-foreground;
+                        font-size: 12px * root.font-scale;
+                    }
+                    VerticalBox {
+                        width: 100%;
+                        visible: root.director-entries.length > 0;
+                        min-height: root.director-entries.length > 0 ? 34px * root.font-scale : 0px;
+                        preferred-height: 0px;
+                        spacing: 2px * root.font-scale;
+                        for dir in root.director-entries : Button {
+                            height: 32px * root.font-scale;
+                            text: dir.name;
+                            clicked => { root.click-person(dir.name, dir.tmdb_id); }
+                        }
+                    }
+
+                    Text {
+                        visible: root.cast-entries.length > 0;
+                        text: "Main cast";
+                        color: Palette.alternate-foreground;
+                        font-size: 12px * root.font-scale;
+                    }
+                    ScrollView {
+                        width: 100%;
+                        visible: root.cast-entries.length > 0;
+                        min-height: root.detail-mode != "person" && root.cast-entries.length > 0
+                            ? 48px * root.font-scale
+                            : 0px;
+                        preferred-height: 0px;
+                        vertical-stretch: root.detail-mode != "person" && root.cast-entries.length > 0 ? 1000 : 0;
+                        content-height: ((root.cast-entries.length + 1) / 2) * (44px * root.font-scale);
+
+                        GridLayout {
+                            width: 100%;
+                            height: ((root.cast-entries.length + 1) / 2) * (44px * root.font-scale);
+                            spacing: 6px * root.font-scale;
+                            for cast[idx] in root.cast-entries : Button {
+                                row: idx / 2;
+                                col: Math.mod(idx, 2);
+                                width: (parent.width - 6px * root.font-scale) / 2;
+                                height: 36px * root.font-scale;
+                                text: cast.name + (cast.character != "" ? (" as " + cast.character) : "");
+                                clicked => { root.click-person(cast.name, cast.tmdb_id); }
+                            }
+                        }
+                    }
                 }
 
                 Text {
                     text: root.status-text;
                     color: Palette.alternate-foreground;
-                    font-size: 11px;
+                    font-size: 11px * root.font-scale;
                 }
             }
+        }
         }
     }
 }

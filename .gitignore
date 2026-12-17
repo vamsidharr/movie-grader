@@ -1,1 +1,7 @@
-/target
+/target/
+STATE.md
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
