@@ -43,6 +43,7 @@ Streaming availability defaults to the US region. Set `TMDB_WATCH_REGION` to ano
 - Rust stable with Cargo
 - A Slint-supported desktop environment
 - Linux builds may require the usual GTK/font/OpenGL development runtime libraries for the selected Slint backend
+- Windows builds require Rust's MSVC toolchain plus Visual Studio C++ build tools.
 
 The GUI uses Slint 1.19.1 and the native winit backend.
 
@@ -67,6 +68,38 @@ Uninstall:
 ```
 
 Use the same `--prefix` during uninstall if it was changed during installation.
+
+## Install on Windows
+
+Run the script that matches your Windows architecture from PowerShell. Both scripts build a release executable, install it per-user, and create a Start menu shortcut.
+
+Windows x64:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-windows-x64.ps1
+```
+
+Windows ARM64:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-windows-arm64.ps1
+```
+
+The ARM64 script builds the native `aarch64-pc-windows-msvc` target. Install the Visual Studio C++ ARM64 build tools before running it.
+
+Both installers accept these optional parameters:
+
+```powershell
+-SkipBuild                         # Use an existing target/<architecture>/release build
+-Prefix "C:\Apps\Movie Grader"       # Override the install directory
+-Uninstall                          # Remove the installation and Start menu shortcut
+```
+
+For example:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-windows-x64.ps1 -Uninstall
+```
 
 ## Build and run
 
@@ -113,6 +146,9 @@ These commands contact the configured upstream services and therefore require ne
 - `ui/app.ui.slint` - Slint window, menus, lists, galleries, and responsive layout
 - `ui/assets/app-icon.svg` - application icon
 - `build.rs` - Slint UI compilation
+- `install.sh` - Linux installer
+- `install-windows-x64.ps1` - native Windows x64 installer
+- `install-windows-arm64.ps1` - native Windows ARM64 installer
 
 ## Privacy and caching
 

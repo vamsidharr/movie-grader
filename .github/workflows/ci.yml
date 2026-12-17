@@ -41,3 +41,28 @@ jobs:
       - run: cargo clippy --all-targets --all-features --no-deps -- -D warnings
       - run: cargo test
       - run: cargo build --release
+
+  windows-installer-scripts:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $files = @(
+            'install-windows-x64.ps1',
+            'install-windows-arm64.ps1',
+            'scripts/install-windows.ps1'
+          )
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $file),
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -ne 0) {
+              throw "PowerShell parse errors in ${file}: $($errors | Out-String)"
+            }
+          }
