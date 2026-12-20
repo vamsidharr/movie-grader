@@ -61,6 +61,18 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+case "$PREFIX" in
+    *"
+"*|*"	"*|*""*)
+        echo "error: install prefix cannot contain newline, carriage return, or tab" >&2
+        exit 2
+        ;;
+esac
+if printf '%s' "$PREFIX" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "error: install prefix contains an unsafe control character" >&2
+    exit 2
+fi
+
 PREFIX=$(printf '%s' "$PREFIX" | sed 's:/*$::')
 [ -n "$PREFIX" ] || PREFIX=/
 
@@ -69,11 +81,18 @@ DESKTOP_PATH="$PREFIX/share/applications/$APP_ID.desktop"
 ICON_PATH="$PREFIX/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    rm -f "$BIN_PATH" "$DESKTOP_PATH" "$ICON_PATH"
-    if command -v update-desktop-database >/dev/null 2>&1; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "error: python3 is required for safe destination traversal" >&2
+        exit 1
+    fi
+    python3 "$SCRIPT_DIR/scripts/install-destination.py" uninstall "$PREFIX"
+    # Cache databases are omitted while elevated: these external tools do not
+    # provide descriptor-relative no-follow writes.  They remain best-effort for
+    # an ordinary user install.
+    if [ "$(id -u)" -ne 0 ] && command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
     fi
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    if [ "$(id -u)" -ne 0 ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
     fi
     echo "Uninstalled $APP_NAME from $PREFIX"
@@ -81,57 +100,59 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    if ! command -v cargo >/dev/null 2>&1; then
-        echo "error: cargo is required to build $APP_NAME" >&2
-        exit 1
-    fi
     echo "Building $APP_NAME release binary..."
-    (
-        cd "$SCRIPT_DIR"
-        cargo build --release
-    )
+    if [ "$(id -u)" -eq 0 ]; then
+        if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ] || ! command -v runuser >/dev/null 2>&1; then
+            echo "error: refusing to execute build scripts as root; run the build as a non-root user" >&2
+            exit 1
+        fi
+        if ! runuser -u "$SUDO_USER" -- sh -c 'cd "$1" && exec cargo build --release' sh "$SCRIPT_DIR"; then
+            echo "error: build as $SUDO_USER failed" >&2
+            exit 1
+        fi
+    else
+        if ! command -v cargo >/dev/null 2>&1; then
+            echo "error: cargo is required to build $APP_NAME" >&2
+            exit 1
+        fi
+        (
+            cd "$SCRIPT_DIR"
+            cargo build --release
+        )
+    fi
 fi
 
 SOURCE_BINARY="$SCRIPT_DIR/target/release/$APP_ID"
 SOURCE_ICON="$SCRIPT_DIR/ui/assets/app-icon.svg"
 
-if [ ! -x "$SOURCE_BINARY" ]; then
-    echo "error: release binary not found: $SOURCE_BINARY" >&2
-    echo "Run without --skip-build to build it." >&2
-    exit 1
-fi
-if [ ! -f "$SOURCE_ICON" ]; then
-    echo "error: application icon not found: $SOURCE_ICON" >&2
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required for safe install file handling" >&2
     exit 1
 fi
 
-mkdir -p \
-    "$PREFIX/bin" \
-    "$PREFIX/share/applications" \
-    "$PREFIX/share/icons/hicolor/scalable/apps"
+expected_uid=$(id -u)
+if [ "$expected_uid" -eq 0 ] && [ -n "${SUDO_UID:-}" ]; then
+    expected_uid=$SUDO_UID
+elif [ "$expected_uid" -eq 0 ] && [ "$SKIP_BUILD" -eq 1 ] && [ -n "${SUDO_USER:-}" ]; then
+    expected_uid=$(id -u "$SUDO_USER")
+fi
 
-install -m 0755 "$SOURCE_BINARY" "$BIN_PATH"
-install -m 0644 "$SOURCE_ICON" "$ICON_PATH"
+# Desktop Entry Exec uses a quoted argument; escape Desktop Entry reserved chars
+# so installation prefixes containing spaces, quotes, or backslashes stay valid.
+EXEC_BIN_PATH=$(printf '%s' "$BIN_PATH" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g; s/%/%%/g')
 
-cat > "$DESKTOP_PATH" <<EOF
-[Desktop Entry]
-Type=Application
-Name=$APP_NAME
-Comment=Compare movie and TV ratings from multiple sources
-Exec=$BIN_PATH
-Icon=$APP_ID
-Terminal=false
-Categories=AudioVideo;Video;
-Keywords=movies;tv;ratings;imdb;rottentomatoes;metacritic;letterboxd;
-StartupNotify=true
-StartupWMClass=$APP_ID
-EOF
-chmod 0644 "$DESKTOP_PATH"
+# The helper opens both sources and creates every destination leaf relative to
+# stable no-follow directory descriptors.  No pathname staging is handed across
+# processes, so an elevated installer never trusts TMPDIR for file contents.
+python3 "$SCRIPT_DIR/scripts/install-destination.py" install-package \
+    "$PREFIX" "$SOURCE_BINARY" "$SOURCE_ICON" "$expected_uid" "$EXEC_BIN_PATH"
 
-if command -v update-desktop-database >/dev/null 2>&1; then
+# The cache tools below use path-based writes internally, so elevated installs
+# deliberately leave these cosmetic databases to the package manager/session.
+if [ "$(id -u)" -ne 0 ] && command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
 fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+if [ "$(id -u)" -ne 0 ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
 fi
 

@@ -7,6 +7,9 @@ export struct Candidate {
     actors: string,
     // "movie"/"tvSeries"/"tvMiniSeries" for IMDb results, "person" for TMDB results.
     media_type: string,
+    in_watchlist: bool,
+    in_favorites: bool,
+    rank: int,
 }
 
 export struct CreditPerson {
@@ -49,6 +52,181 @@ component ScoreCard inherits Rectangle {
     }
 }
 
+component HeartToggle inherits Rectangle {
+    in property <bool> selected: false;
+    in property <float> font-scale: 1.0;
+    in property <string> label: "Toggle My Watch List";
+    callback clicked();
+
+    width: 44px * root.font-scale;
+    height: 40px * root.font-scale;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Palette.border;
+    background: transparent;
+
+    Text {
+        text: root.selected ? "♥" : "♡";
+        color: root.selected ? #d9363e : Palette.foreground;
+        font-size: 24px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DragHandle inherits Rectangle {
+    in property <float> font-scale: 1.0;
+    callback dragged(int);
+
+    width: 28px * root.font-scale;
+    height: 40px * root.font-scale;
+    background: transparent;
+
+    Text {
+        text: "↕";
+        color: Palette.alternate-foreground;
+        font-size: 18px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: ns-resize;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                let delta = round((self.mouse-y - self.pressed-y) / (56px * root.font-scale));
+                if (delta != 0) {
+                    root.dragged(delta);
+                }
+            }
+        }
+    }
+}
+
+component WatchlistIconButton inherits Rectangle {
+    in property <float> font-scale: 1.0;
+    callback clicked();
+
+    width: 54px * root.font-scale;
+    height: 40px * root.font-scale;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Palette.border;
+    background: transparent;
+
+    Image {
+        x: 9px * root.font-scale;
+        y: 7px * root.font-scale;
+        width: 28px * root.font-scale;
+        height: 28px * root.font-scale;
+        source: @image-url("assets/app-icon.svg");
+        image-fit: contain;
+    }
+
+    Text {
+        x: 27px * root.font-scale;
+        y: 15px * root.font-scale;
+        width: 20px * root.font-scale;
+        height: 20px * root.font-scale;
+        text: "♥";
+        color: #d9363e;
+        font-size: 17px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component FavoritePeopleIconButton inherits Rectangle {
+    in property <float> font-scale: 1.0;
+    callback clicked();
+
+    width: 54px * root.font-scale;
+    height: 40px * root.font-scale;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Palette.border;
+    background: transparent;
+
+    Text {
+        x: 6px * root.font-scale;
+        y: 5px * root.font-scale;
+        width: 30px * root.font-scale;
+        height: 30px * root.font-scale;
+        text: "★";
+        color: #f5c518;
+        font-size: 25px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 27px * root.font-scale;
+        y: 15px * root.font-scale;
+        width: 20px * root.font-scale;
+        height: 20px * root.font-scale;
+        text: "♥";
+        color: #d9363e;
+        font-size: 17px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SearchIconButton inherits Rectangle {
+    in property <float> font-scale: 1.0;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 44px * root.font-scale;
+    height: 40px * root.font-scale;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Palette.border;
+    background: transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    Text {
+        text: "🔍";
+        font-size: 21px * root.font-scale;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
 component StaticSeparator inherits Rectangle {
     in property <float> font-scale: 1.0;
 
@@ -76,6 +254,13 @@ export component AppWindow inherits Window {
     callback search(string, string);
     callback top-list(string, string);
     callback pick-candidate(int);
+    callback toggle-watchlist-candidate(int);
+    callback move-watchlist-candidate(int, int);
+    callback show-watchlist();
+    callback toggle-current-watchlist();
+    callback toggle-favorites-candidate(int);
+    callback show-favorites();
+    callback toggle-current-favorites();
     callback click-person(string, string);
     callback click-credit(string, string);
     callback go-back();
@@ -98,11 +283,13 @@ export component AppWindow inherits Window {
     in-out property <string> results-title: "Results";
     in-out property <string> detail-mode: "title";
     in-out property <bool> can-go-back: false;
+    in-out property <bool> current-in-watchlist: false;
+    in-out property <bool> current-in-favorites: false;
     in-out property <image> preview-image;
     in-out property <string> preview-caption;
-    in-out property <float> font-scale: 1.5;
-    in-out property <string> font-scale-label: "150%";
-    in-out property <length> left-panel-width: 360px;
+    in-out property <float> font-scale: 1.25;
+    in-out property <string> font-scale-label: "125%";
+    in-out property <length> left-panel-width: 0px;
     in-out property <float> gallery-height-scale: 0.30;
 
     in property <string> movie-title;
@@ -127,6 +314,14 @@ export component AppWindow inherits Window {
     MenuBar {
         Menu {
             title: "File";
+            MenuItem {
+                title: "My Watch List";
+                activated => { root.show-watchlist(); }
+            }
+            MenuItem {
+                title: "My Favorite People";
+                activated => { root.show-favorites(); }
+            }
             MenuItem {
                 title: "Quit";
                 shortcut: @keys(Control + Q);
@@ -304,6 +499,16 @@ export component AppWindow inherits Window {
         HorizontalBox {
             spacing: 8px;
 
+            WatchlistIconButton {
+                font-scale: root.font-scale;
+                clicked => { root.show-watchlist(); }
+            }
+
+            FavoritePeopleIconButton {
+                font-scale: root.font-scale;
+                clicked => { root.show-favorites(); }
+            }
+
             ComboBox {
                 width: 108px * root.font-scale;
                 model: root.search-options;
@@ -320,9 +525,8 @@ export component AppWindow inherits Window {
                 accepted => { root.search(root.query-text, root.search-mode); }
             }
 
-            Button {
-                width: 84px * root.font-scale;
-                text: "Search";
+            SearchIconButton {
+                font-scale: root.font-scale;
                 enabled: !root.loading;
                 clicked => { root.search(root.query-text, root.search-mode); }
             }
@@ -341,8 +545,8 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
 
-            VerticalBox {
-                width: max(240px, root.left-panel-width);
+            left-panel := VerticalBox {
+                width: max(240px, root.left-panel-width > 0px ? root.left-panel-width : content-row.width * 0.20);
                 spacing: 4px;
                 vertical-stretch: 1;
 
@@ -371,23 +575,57 @@ export component AppWindow inherits Window {
                             clicked => { root.pick-candidate(idx); }
                         }
 
-                        VerticalBox {
+                        HorizontalBox {
                             padding: 6px;
-                            spacing: 2px;
-                            Text {
-                                text: cand.media_type == "person"
-                                    ? cand.title
-                                    : (cand.title + (cand.year != "" ? (" (" + cand.year + ")") : "")
-                                       + (cand.media_type == "tvSeries" || cand.media_type == "tvMiniSeries" ? " · TV" : ""));
-                                color: idx == root.selected-index ? Palette.selection-foreground : Palette.foreground;
-                                font-weight: 700;
-                                overflow: elide;
+                            spacing: 6px;
+
+                            DragHandle {
+                                visible: root.results-title == "My Watch List";
+                                font-scale: root.font-scale;
+                                dragged(delta) => { root.move-watchlist-candidate(idx, delta); }
                             }
+
                             Text {
-                                text: cand.actors;
-                                color: Palette.alternate-foreground;
+                                visible: root.results-title == "My Watch List";
+                                width: 28px * root.font-scale;
+                                text: cand.rank == 0 ? "-" : ("" + cand.rank);
+                                color: cand.rank == 0 ? Palette.alternate-foreground : Palette.foreground;
                                 font-size: 11px * root.font-scale;
-                                overflow: elide;
+                                font-weight: cand.rank == 0 ? 400 : 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalBox {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: cand.media_type == "person"
+                                        ? cand.title
+                                        : (cand.title + (cand.year != "" ? (" (" + cand.year + ")") : "")
+                                           + (cand.media_type == "tvSeries" || cand.media_type == "tvMiniSeries" ? " · TV" : ""));
+                                    color: idx == root.selected-index ? Palette.selection-foreground : Palette.foreground;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: cand.actors;
+                                    color: Palette.alternate-foreground;
+                                    font-size: 11px * root.font-scale;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HeartToggle {
+                                selected: cand.media_type == "person" ? cand.in_favorites : cand.in_watchlist;
+                                font-scale: root.font-scale;
+                                clicked => {
+                                    if (cand.media_type == "person") {
+                                        root.toggle-favorites-candidate(idx);
+                                    } else {
+                                        root.toggle-watchlist-candidate(idx);
+                                    }
+                                }
                             }
                         }
                     }
@@ -414,7 +652,7 @@ export component AppWindow inherits Window {
                         if (self.pressed) {
                             root.left-panel-width = max(240px, min(
                                 content-row.width - 320px,
-                                root.left-panel-width + self.mouse-x - self.pressed-x
+                                left-panel.width + self.mouse-x - self.pressed-x
                             ));
                         }
                     }
@@ -437,6 +675,19 @@ export component AppWindow inherits Window {
                             text: "← Back";
                             enabled: root.can-go-back;
                             clicked => { root.go-back(); }
+                        }
+
+                        HeartToggle {
+                            visible: root.movie-title != "";
+                            selected: root.detail-mode == "person" ? root.current-in-favorites : root.current-in-watchlist;
+                            font-scale: root.font-scale;
+                            clicked => {
+                                if (root.detail-mode == "person") {
+                                    root.toggle-current-favorites();
+                                } else {
+                                    root.toggle-current-watchlist();
+                                }
+                            }
                         }
 
                         Rectangle { horizontal-stretch: 1; }

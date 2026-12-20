@@ -1,12 +1,12 @@
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
+use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, SystemTime};
 
 slint::include_modules!();
 
@@ -19,7 +19,8 @@ const TOPIC_CACHE_LIMIT: usize = 40;
 const HISTORY_LIMIT: usize = 30;
 
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-static WORKER_SLOTS: OnceLock<WorkerSlots> = OnceLock::new();
+static WORKER_QUEUE: OnceLock<mpsc::SyncSender<QueuedJob>> = OnceLock::new();
+static PERSISTENCE_QUEUE: OnceLock<PersistenceQueue> = OnceLock::new();
 static ATTR_RE: OnceLock<regex::Regex> = OnceLock::new();
 static RT_ROW_RE: OnceLock<regex::Regex> = OnceLock::new();
 static RT_MOVIE_LINK_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -31,52 +32,246 @@ static HTML_TITLE_RE: OnceLock<regex::Regex> = OnceLock::new();
 static HTML_YEAR_RE: OnceLock<regex::Regex> = OnceLock::new();
 static JSONLD_RE: OnceLock<regex::Regex> = OnceLock::new();
 static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static IMAGE_DECODE_LOCK: Mutex<()> = Mutex::new(());
 static TMDB_CREDENTIAL_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-struct WorkerSlots {
-    available: Mutex<usize>,
-    released: Condvar,
+struct QueuedJob {
+    generation: Option<(Arc<AtomicU64>, u64)>,
+    run: Box<dyn FnOnce() + Send>,
 }
 
-struct WorkerPermit<'a> {
-    slots: &'a WorkerSlots,
+fn enqueue_worker_job<F>(
+    sender: &mpsc::SyncSender<QueuedJob>,
+    generation: Option<(Arc<AtomicU64>, u64)>,
+    run: F,
+) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    sender
+        .try_send(QueuedJob {
+            generation,
+            run: Box::new(run),
+        })
+        .is_ok()
 }
 
-impl WorkerSlots {
-    fn new(limit: usize) -> Self {
-        Self {
-            available: Mutex::new(limit),
-            released: Condvar::new(),
+fn spawn_worker_job<F>(generation: Option<(Arc<AtomicU64>, u64)>, run: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let sender = WORKER_QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<QueuedJob>(32);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..4 {
+            let receiver = receiver.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("movie-grader-worker-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = receiver.lock().unwrap().recv();
+                        let Ok(job) = job else { break };
+                        if job
+                            .generation
+                            .as_ref()
+                            .is_some_and(|(generation, expected)| {
+                                !request_is_current(generation, *expected)
+                            })
+                        {
+                            continue;
+                        }
+                        (job.run)();
+                    }
+                });
+        }
+        sender
+    });
+    enqueue_worker_job(sender, generation, run)
+}
+
+fn report_worker_queue_full(
+    ui: &slint::Weak<AppWindow>,
+    generation: &Arc<AtomicU64>,
+    expected: u64,
+    message: &str,
+) {
+    if !request_is_current(generation, expected) {
+        return;
+    }
+    if let Some(window) = ui.upgrade() {
+        window.set_loading(false);
+        window.set_status_text(SharedString::from(message));
+    }
+}
+
+type PersistenceJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+enum PersistenceMessage {
+    Run(PersistenceJob),
+    Flush(mpsc::SyncSender<()>),
+}
+
+struct PersistenceQueue {
+    sender: mpsc::SyncSender<PersistenceMessage>,
+    failures: Arc<Mutex<Vec<String>>>,
+}
+
+impl PersistenceQueue {
+    fn new(capacity: usize) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<PersistenceMessage>(capacity);
+        let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+        let worker_failures = failures.clone();
+        let _ = std::thread::Builder::new()
+            .name("movie-grader-persistence".to_string())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        PersistenceMessage::Run(run) => {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                            let error = match result {
+                                Ok(Ok(())) => None,
+                                Ok(Err(error)) => Some(error),
+                                Err(_) => Some("persistence worker panicked".to_string()),
+                            };
+                            if let Some(error) = error {
+                                eprintln!("error: {error}");
+                                record_persistence_failure(&worker_failures, error);
+                            }
+                        }
+                        PersistenceMessage::Flush(complete) => {
+                            let _ = complete.send(());
+                        }
+                    }
+                }
+            });
+        Self { sender, failures }
+    }
+
+    fn enqueue<F>(&self, run: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        match self.sender.try_send(PersistenceMessage::Run(Box::new(run))) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                let error = "persistence queue is full; the change was not saved".to_string();
+                record_persistence_failure(&self.failures, error.clone());
+                Err(error)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let error =
+                    "persistence worker is unavailable; the change was not saved".to_string();
+                record_persistence_failure(&self.failures, error.clone());
+                Err(error)
+            }
         }
     }
 
-    fn acquire(&self) -> WorkerPermit<'_> {
-        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
-        while *available == 0 {
-            available = self
-                .released
-                .wait(available)
-                .unwrap_or_else(|e| e.into_inner());
+    fn flush(&self, timeout: Duration) -> Result<(), String> {
+        let (complete_tx, complete_rx) = mpsc::sync_channel(0);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut message = PersistenceMessage::Flush(complete_tx);
+        loop {
+            match self.sender.try_send(message) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("persistence shutdown worker is unavailable".to_string());
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("persistence shutdown queue did not drain in time".to_string());
+                    }
+                    message = returned;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         }
-        *available -= 1;
-        WorkerPermit { slots: self }
+        complete_rx
+            .recv_timeout(timeout)
+            .map_err(|error| format!("persistence shutdown worker did not finish: {error}"))?;
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "persistence failures: {}",
+                std::mem::take(&mut *failures).join("; ")
+            ))
+        }
     }
 }
 
-impl Drop for WorkerPermit<'_> {
-    fn drop(&mut self) {
-        let mut available = self
-            .slots
-            .available
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *available += 1;
-        self.slots.released.notify_one();
+fn record_persistence_failure(failures: &Arc<Mutex<Vec<String>>>, error: String) {
+    let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
+    failures.push(error);
+    if failures.len() > 16 {
+        let discard = failures.len() - 16;
+        failures.drain(..discard);
     }
 }
 
-fn acquire_worker_slot() -> WorkerPermit<'static> {
-    WORKER_SLOTS.get_or_init(|| WorkerSlots::new(4)).acquire()
+fn spawn_persistence_job<F>(run: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    PERSISTENCE_QUEUE
+        .get_or_init(|| PersistenceQueue::new(16))
+        .enqueue(run)
+}
+
+fn invoke_event_loop_or_report<F>(description: &str, callback: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if let Err(error) = slint::invoke_from_event_loop(callback) {
+        eprintln!("warning: {description} could not reach the UI event loop: {error}");
+    }
+}
+
+fn spawn_persistence_job_visible<F>(ui: &slint::Weak<AppWindow>, description: &str, run: F) -> bool
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    match spawn_persistence_job(run) {
+        Ok(()) => true,
+        Err(error) => {
+            let error = format!("{description}: {error}");
+            eprintln!("error: {error}");
+            if let Some(window) = ui.upgrade() {
+                window.set_status_text(SharedString::from(error));
+            }
+            false
+        }
+    }
+}
+
+fn dispatch_persistence_completion<F>(
+    description: &str,
+    operation_error: Option<String>,
+    callback: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + 'static + Send,
+{
+    let result = slint::invoke_from_event_loop(callback);
+    match (result, operation_error) {
+        (Err(error), Some(operation_error)) => Err(format!(
+            "{description} completion could not be dispatched ({error}); original error: {operation_error}"
+        )),
+        (Err(error), None) => Err(format!(
+            "{description} completion could not be dispatched: {error}"
+        )),
+        (Ok(()), Some(operation_error)) => Err(format!("{description} failed: {operation_error}")),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+fn flush_persistence_jobs() -> Result<(), String> {
+    let Some(queue) = PERSISTENCE_QUEUE.get() else {
+        return Ok(());
+    };
+    queue.flush(Duration::from_secs(5))
 }
 
 fn agent() -> ureq::Agent {
@@ -174,8 +369,587 @@ where
     }
 }
 
-fn write_cache_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+#[derive(Debug)]
+enum AtomicWriteError {
+    Uncommitted(std::io::Error),
+    CommittedDurability(std::io::Error),
+}
+
+impl AtomicWriteError {
+    fn committed(&self) -> bool {
+        matches!(self, Self::CommittedDurability(_))
+    }
+
+    fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::Uncommitted(error) | Self::CommittedDurability(error) => error,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn os_string_cstring(value: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(value.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+#[cfg(unix)]
+fn open_unix_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Component;
+
+    let anchor = if path.is_absolute() { "/" } else { "." };
+    let mut current = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(anchor)?;
+
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "persistence path contains unsupported traversal",
+                ));
+            }
+        };
+        let name = os_string_cstring(name)?;
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        let fd = if fd >= 0 {
+            fd
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            let created = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) };
+            if created != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let fd = unsafe {
+                libc::openat(
+                    current.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            fd
+        };
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let directory = open_unix_directory(path)?;
+    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_paths {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::Component;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_CREATE: u32 = 0x0000_0002;
+    const FILE_OPEN: u32 = 0x0000_0001;
+    const FILE_OPEN_IF: u32 = 0x0000_0003;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const DELETE: u32 = 0x0001_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+    const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: RawHandle,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut std::ffi::c_void,
+        security_quality_of_service: *mut std::ffi::c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoStatusBlock {
+        status: i32,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct FileRenameInformation {
+        replace_if_exists: u32,
+        root_directory: RawHandle,
+        file_name_length: u32,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut RawHandle,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *mut i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut std::ffi::c_void,
+            ea_length: u32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            file_handle: RawHandle,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut std::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().collect()
+    }
+
+    fn nt_error(operation: &str, status: i32) -> std::io::Error {
+        let kind = match status as u32 {
+            0xc000_0034 | 0xc000_003a => std::io::ErrorKind::NotFound,
+            0xc000_0035 => std::io::ErrorKind::AlreadyExists,
+            0xc000_0022 => std::io::ErrorKind::PermissionDenied,
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(
+            kind,
+            format!("{operation} failed (NTSTATUS 0x{:08x})", status as u32),
+        )
+    }
+
+    fn open_relative(
+        root: Option<RawHandle>,
+        name: &[u16],
+        desired: u32,
+        directory: bool,
+        create: bool,
+    ) -> std::io::Result<File> {
+        let mut name = name.to_vec();
+        let mut unicode = UnicodeString {
+            length: (name.len() * 2) as u16,
+            maximum_length: (name.len() * 2) as u16,
+            buffer: name.as_mut_ptr(),
+        };
+        let object = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: root.unwrap_or(std::ptr::null_mut()),
+            object_name: &mut unicode,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut status = IoStatusBlock::default();
+        let mut handle = std::ptr::null_mut();
+        let disposition = if create {
+            if directory { FILE_OPEN_IF } else { FILE_CREATE }
+        } else {
+            FILE_OPEN
+        };
+        let options = FILE_SYNCHRONOUS_IO_NONALERT
+            | FILE_OPEN_REPARSE_POINT
+            | if directory { FILE_DIRECTORY_FILE } else { 0 };
+        let result = unsafe {
+            NtCreateFile(
+                &mut handle,
+                desired | SYNCHRONIZE,
+                &object,
+                &mut status,
+                std::ptr::null_mut(),
+                0,
+                FILE_SHARE_ALL,
+                disposition,
+                options,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err(nt_error("safe no-reparse open", result));
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other("path component is a reparse point"));
+        }
+        if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
+            return Err(std::io::Error::other(
+                "path component has unexpected file type",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn open_directory(path: &Path) -> std::io::Result<OwnedHandle> {
+        let mut components = path.components();
+        let prefix = components.next().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty Windows path")
+        })?;
+        let Component::Prefix(prefix) = prefix else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows persistence paths must be absolute",
+            ));
+        };
+        let root = components.next();
+        if !matches!(root, Some(Component::RootDir)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows persistence paths must have a volume root",
+            ));
+        }
+        let anchor = format!(r"\??\{}\", prefix.as_os_str().to_string_lossy());
+        let anchor_wide = wide(OsStr::new(&anchor));
+        let mut current = open_relative(
+            None,
+            &anchor_wide,
+            FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+            true,
+            false,
+        )?;
+        for component in components {
+            let Component::Normal(name) = component else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Windows persistence path contains traversal",
+                ));
+            };
+            current = open_relative(
+                Some(current.as_raw_handle()),
+                &wide(name),
+                FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+                true,
+                true,
+            )?;
+        }
+        Ok(current.into())
+    }
+
+    pub(super) fn open_file(path: &Path, create: bool, delete: bool) -> std::io::Result<File> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("path has no parent"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("path has no file name"))?;
+        let directory = open_directory(parent)?;
+        open_relative(
+            Some(directory.as_raw_handle()),
+            &wide(name),
+            FILE_READ_DATA | FILE_WRITE_DATA | if delete { DELETE } else { 0 },
+            false,
+            create,
+        )
+    }
+
+    pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
+        match open_file(path, false, false) {
+            Ok(file) => Ok(file),
+            Err(_) => match open_file(path, true, false) {
+                Ok(file) => Ok(file),
+                Err(_) => open_file(path, false, false),
+            },
+        }
+    }
+
+    pub(super) fn open_read_file(path: &Path) -> std::io::Result<File> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("path has no parent"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("path has no file name"))?;
+        let directory = open_directory(parent)?;
+        open_relative(
+            Some(directory.as_raw_handle()),
+            &wide(name),
+            FILE_READ_DATA,
+            false,
+            false,
+        )
+    }
+
+    pub(super) fn remove_file(path: &Path) -> std::io::Result<()> {
+        let file = open_file(path, false, true)?;
+        let mut delete = 1_u8;
+        let mut status = IoStatusBlock::default();
+        let result = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                (&mut delete as *mut u8).cast(),
+                1,
+                FILE_DISPOSITION_INFORMATION_CLASS,
+            )
+        };
+        if result < 0 {
+            Err(nt_error("safe relative delete", result))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn replace_file(
+        temp_path: &Path,
+        destination: &Path,
+    ) -> Result<(), AtomicWriteError> {
+        let destination_parent = destination
+            .parent()
+            .ok_or_else(|| std::io::Error::other("destination has no parent"))
+            .map_err(AtomicWriteError::Uncommitted)?;
+        let destination_name = wide(
+            destination
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("destination has no file name"))
+                .map_err(AtomicWriteError::Uncommitted)?,
+        );
+        let directory =
+            open_directory(destination_parent).map_err(AtomicWriteError::Uncommitted)?;
+        let temp = open_file(temp_path, false, true).map_err(AtomicWriteError::Uncommitted)?;
+        let name_len = destination_name.len() * 2;
+        let mut buffer = vec![0_u8; std::mem::size_of::<FileRenameInformation>() + name_len];
+        let info = FileRenameInformation {
+            replace_if_exists: 1,
+            root_directory: directory.as_raw_handle(),
+            file_name_length: name_len as u32,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &info as *const FileRenameInformation as *const u8,
+                buffer.as_mut_ptr(),
+                std::mem::size_of::<FileRenameInformation>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                destination_name.as_ptr() as *const u8,
+                buffer
+                    .as_mut_ptr()
+                    .add(std::mem::size_of::<FileRenameInformation>()),
+                name_len,
+            );
+        }
+        let mut status = IoStatusBlock::default();
+        let result = unsafe {
+            NtSetInformationFile(
+                temp.as_raw_handle(),
+                &mut status,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                FILE_RENAME_INFORMATION_CLASS,
+            )
+        };
+        if result < 0 {
+            Err(AtomicWriteError::Uncommitted(nt_error(
+                "atomic safe rename",
+                result,
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    windows_paths::open_directory(path).map(|_| ())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn open_persistence_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::io::AsRawFd;
+
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    set_private_dir(parent)?;
+    let parent = open_unix_directory(parent)?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+    })?;
+    let name = os_string_cstring(name)?;
+    let mut flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    if create {
+        flags |= libc::O_CREAT | libc::O_EXCL;
+    }
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "persistence target is not a regular file",
+        ));
+    }
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_persistence_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        windows_paths::open_file(path, create, false)
+    }
+    #[cfg(not(windows))]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        set_private_dir(parent)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).read(true);
+        if create {
+            options.create_new(true);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(
+                "persistence target is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(unix)]
+fn replace_file_atomically(temp_path: &Path, destination: &Path) -> Result<(), AtomicWriteError> {
+    use std::os::unix::io::AsRawFd;
+
+    let temp_parent = temp_path.parent().unwrap_or_else(|| Path::new("."));
+    let destination_parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let temp_directory = open_unix_directory(temp_parent).map_err(AtomicWriteError::Uncommitted)?;
+    let destination_directory =
+        open_unix_directory(destination_parent).map_err(AtomicWriteError::Uncommitted)?;
+    let temp_name = os_string_cstring(
+        temp_path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("temporary path has no file name"))
+            .map_err(AtomicWriteError::Uncommitted)?,
+    )
+    .map_err(AtomicWriteError::Uncommitted)?;
+    let destination_name = os_string_cstring(
+        destination
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("destination path has no file name"))
+            .map_err(AtomicWriteError::Uncommitted)?,
+    )
+    .map_err(AtomicWriteError::Uncommitted)?;
+    if unsafe {
+        libc::renameat(
+            temp_directory.as_raw_fd(),
+            temp_name.as_ptr(),
+            destination_directory.as_raw_fd(),
+            destination_name.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(AtomicWriteError::Uncommitted(
+            std::io::Error::last_os_error(),
+        ));
+    }
+    destination_directory
+        .sync_all()
+        .map_err(AtomicWriteError::CommittedDurability)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_file_atomically(temp_path: &Path, destination: &Path) -> Result<(), AtomicWriteError> {
+    std::fs::rename(temp_path, destination).map_err(AtomicWriteError::Uncommitted)?;
+    if let Some(parent) = destination.parent() {
+        std::fs::File::open(parent)
+            .and_then(|parent| parent.sync_all())
+            .map_err(AtomicWriteError::CommittedDurability)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(temp_path: &Path, destination: &Path) -> Result<(), AtomicWriteError> {
+    windows_paths::replace_file(temp_path, destination)
+}
+
+#[cfg(unix)]
+fn remove_persistence_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = open_unix_directory(parent)?;
+    let name = os_string_cstring(path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "temporary path has no name",
+        )
+    })?)?;
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn remove_persistence_file(path: &Path) -> std::io::Result<()> {
+    windows_paths::remove_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_persistence_file(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+fn write_watchlist_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    set_private_dir(parent).map_err(AtomicWriteError::Uncommitted)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let sequence = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_path = parent.join(format!(
@@ -183,23 +957,144 @@ fn write_cache_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id()
     ));
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let mut file =
+            open_persistence_file(&temp_path, true).map_err(AtomicWriteError::Uncommitted)?;
+        file.write_all(bytes)
+            .map_err(AtomicWriteError::Uncommitted)?;
+        file.sync_all().map_err(AtomicWriteError::Uncommitted)?;
         drop(file);
-        match std::fs::rename(&temp_path, path) {
-            Ok(()) => Ok(()),
-            Err(_error) if path.exists() => Ok(()),
-            Err(error) => Err(error),
-        }
+        replace_file_atomically(&temp_path, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+        match remove_persistence_file(&temp_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("warning: could not remove temporary persistence file: {error}")
+            }
+        }
     }
     result
+}
+
+fn write_cache_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
+    write_watchlist_atomically(path, bytes)
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+struct UserSettings {
+    #[serde(default = "default_font_scale")]
+    font_scale: f64,
+    #[serde(default)]
+    left_panel_width: f64,
+}
+
+fn default_font_scale() -> f64 {
+    1.25
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            font_scale: default_font_scale(),
+            left_panel_width: 0.0,
+        }
+    }
+}
+
+fn settings_path() -> Result<PathBuf, String> {
+    let root = dirs::config_dir()
+        .ok_or_else(|| "Could not determine the app config directory".to_string())?;
+    Ok(root.join("movie-grader").join("settings.json"))
+}
+
+fn load_settings(path: &Path) -> Result<Option<UserSettings>, String> {
+    let bytes = match read_file_bounded(path, 64 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read settings: {error}")),
+    };
+    let settings: UserSettings = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Settings file is invalid and was left unchanged: {error}"))?;
+    Ok(Some(UserSettings {
+        font_scale: settings.font_scale.clamp(0.8, 1.8),
+        left_panel_width: if settings.left_panel_width.is_finite() {
+            settings.left_panel_width.clamp(0.0, 20_000.0)
+        } else {
+            0.0
+        },
+    }))
+}
+
+fn save_settings(path: &Path, settings: &UserSettings) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Settings path has no parent".to_string())?;
+    set_private_dir(parent)
+        .map_err(|error| format!("Could not create settings directory: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|error| format!("Could not encode settings: {error}"))?;
+    match write_watchlist_atomically(path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.committed() => {
+            let error = error.into_io_error();
+            eprintln!("warning: settings committed but directory durability failed: {error}");
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "Could not save settings: {}",
+            error.into_io_error()
+        )),
+    }
+}
+
+fn read_file_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::io::AsRawFd;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let directory = open_unix_directory(parent)?;
+        let name = os_string_cstring(path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+        })?)?;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        #[cfg(windows)]
+        {
+            windows_paths::open_read_file(path)?
+        }
+        #[cfg(not(windows))]
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).open(path)?
+        }
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("file is not a regular file"));
+    }
+    if metadata.len() > limit {
+        return Err(std::io::Error::other("file exceeds size limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("file exceeds size limit"));
+    }
+    Ok(bytes)
 }
 
 fn request_is_current(generation: &AtomicU64, expected: u64) -> bool {
@@ -224,7 +1119,7 @@ fn redact_secret(message: &str, secret: &str) -> String {
 
 // ---------- IMDb ----------
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct SuggestItem {
     id: String,
     title: String,
@@ -233,6 +1128,290 @@ struct SuggestItem {
     // "movie", "tvSeries" or "tvMiniSeries". Drives which source URL patterns
     // to use so a TV query never resolves to an unrelated movie.
     media_type: String,
+    #[serde(default = "default_ranked")]
+    ranked: bool,
+}
+
+fn default_ranked() -> bool {
+    true
+}
+
+fn watchlist_path() -> Result<PathBuf, String> {
+    let root =
+        dirs::data_dir().ok_or_else(|| "Could not determine the app data directory".to_string())?;
+    Ok(root.join("movie-grader").join("watchlist.json"))
+}
+
+fn watchlist_key(item: &SuggestItem) -> String {
+    format!("{}:{}", item.media_type, item.id)
+}
+
+fn same_collection_item(left: &SuggestItem, right: &SuggestItem) -> bool {
+    left.media_type == right.media_type && left.id == right.id
+}
+
+fn completion_matches_current_topic(
+    current: Option<&SuggestItem>,
+    completed: &SuggestItem,
+) -> bool {
+    current.is_some_and(|item| same_collection_item(item, completed))
+}
+
+fn collection_index(items: &[SuggestItem]) -> HashSet<(&str, &str)> {
+    items
+        .iter()
+        .map(|item| (item.media_type.as_str(), item.id.as_str()))
+        .collect()
+}
+
+fn load_watchlist(path: &Path) -> Result<Vec<SuggestItem>, String> {
+    let bytes = match read_file_bounded(path, 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Could not read My Watch List: {error}")),
+    };
+    if bytes.len() as u64 > 1024 * 1024 {
+        return Err("My Watch List file exceeded 1 MiB".to_string());
+    }
+    let items: Vec<SuggestItem> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Could not parse My Watch List: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(items
+        .into_iter()
+        .filter(|item| item.media_type != "person" && seen.insert(watchlist_key(item)))
+        .collect())
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    set_private_dir(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::io::AsRawFd;
+        let directory = open_unix_directory(parent)?;
+        let name = os_string_cstring(path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path has no file name",
+            )
+        })?)?;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("lock target is not a regular file"));
+        }
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        {
+            windows_paths::open_lock(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).read(true).write(true).truncate(false);
+            let file = options.open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("lock target is not a regular file"));
+            }
+            Ok(file)
+        }
+    }
+}
+
+fn save_atomic_persistence(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<Option<String>, String> {
+    match write_watchlist_atomically(path, bytes) {
+        Ok(()) => Ok(None),
+        Err(error) if error.committed() => {
+            let error = error.into_io_error();
+            Ok(Some(format!(
+                "{label} saved, but persistence durability sync failed: {error}"
+            )))
+        }
+        Err(error) => Err(format!("Could not save {label}: {}", error.into_io_error())),
+    }
+}
+
+struct CollectionMutation {
+    items: Vec<SuggestItem>,
+    changed: bool,
+    warning: Option<String>,
+}
+
+fn finish_collection_mutation(
+    items: Vec<SuggestItem>,
+    changed: bool,
+    persistence_warning: Option<String>,
+    unlock_result: std::io::Result<()>,
+) -> Result<CollectionMutation, String> {
+    let warning = match unlock_result {
+        Ok(()) => persistence_warning,
+        Err(error) if changed => {
+            let unlock_warning =
+                format!("Collection saved, but unlocking the collection lock failed: {error}");
+            Some(match persistence_warning {
+                Some(save_warning) => format!("{save_warning}; {unlock_warning}"),
+                None => unlock_warning,
+            })
+        }
+        Err(error) => return Err(format!("Could not unlock collection: {error}")),
+    };
+    Ok(CollectionMutation {
+        items,
+        changed,
+        warning,
+    })
+}
+
+fn mutate_collection_file<F>(
+    path: &Path,
+    loader: fn(&Path) -> Result<Vec<SuggestItem>, String>,
+    saver: fn(&Path, &[SuggestItem]) -> Result<Option<String>, String>,
+    mutate: F,
+) -> Result<CollectionMutation, String>
+where
+    F: FnOnce(&mut Vec<SuggestItem>) -> bool,
+{
+    use fs2::FileExt;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Collection path has no parent".to_string())?;
+    set_private_dir(parent)
+        .map_err(|error| format!("Could not create collection directory: {error}"))?;
+    let lock_path = path.with_extension("lock");
+    let lock_file = open_lock_file(&lock_path)
+        .map_err(|error| format!("Could not safely open collection lock: {error}"))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|error| format!("Could not lock collection: {error}"))?;
+    let mut items = loader(path)?;
+    let changed = mutate(&mut items);
+    let persistence_warning = if changed { saver(path, &items)? } else { None };
+    let unlock_result = lock_file.unlock();
+    finish_collection_mutation(items, changed, persistence_warning, unlock_result)
+}
+
+fn save_watchlist(path: &Path, items: &[SuggestItem]) -> Result<Option<String>, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "My Watch List path has no parent".to_string())?;
+    set_private_dir(parent).map_err(|e| format!("Could not create the app data directory: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(items)
+        .map_err(|e| format!("Could not encode My Watch List: {e}"))?;
+    save_atomic_persistence(path, &bytes, "My Watch List")
+}
+
+fn watchlist_contains(items: &[SuggestItem], candidate: &SuggestItem) -> bool {
+    let key = (candidate.media_type.as_str(), candidate.id.as_str());
+    items
+        .iter()
+        .any(|item| (item.media_type.as_str(), item.id.as_str()) == key)
+}
+
+fn toggle_watchlist_item(items: &mut Vec<SuggestItem>, candidate: &SuggestItem) -> bool {
+    if let Some(position) = items
+        .iter()
+        .position(|item| same_collection_item(item, candidate))
+    {
+        items.remove(position);
+        false
+    } else {
+        let mut candidate = candidate.clone();
+        candidate.ranked = false;
+        items.insert(0, candidate);
+        true
+    }
+}
+
+fn move_watchlist_item(items: &mut Vec<SuggestItem>, index: usize, delta: i32) -> bool {
+    let target = if delta < 0 {
+        index.checked_sub(delta.unsigned_abs() as usize)
+    } else {
+        index.checked_add(delta as usize)
+    };
+    let Some(target) = target else { return false };
+    if index >= items.len() || target >= items.len() || index == target {
+        return false;
+    }
+    let mut item = items.remove(index);
+    item.ranked = true;
+    items.insert(target, item);
+    true
+}
+
+fn favorites_path() -> Result<PathBuf, String> {
+    let root =
+        dirs::data_dir().ok_or_else(|| "Could not determine the app data directory".to_string())?;
+    Ok(root.join("movie-grader").join("favorites.json"))
+}
+
+fn load_favorites(path: &Path) -> Result<Vec<SuggestItem>, String> {
+    let bytes = match read_file_bounded(path, 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Could not read Favorite People: {error}")),
+    };
+    if bytes.len() as u64 > 1024 * 1024 {
+        return Err("Favorite People file exceeded 1 MiB".to_string());
+    }
+    let items: Vec<SuggestItem> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Could not parse Favorite People: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(items
+        .into_iter()
+        .filter(|item| item.media_type == "person" && seen.insert(watchlist_key(item)))
+        .collect())
+}
+
+fn save_favorites(path: &Path, items: &[SuggestItem]) -> Result<Option<String>, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Favorite People path has no parent".to_string())?;
+    set_private_dir(parent).map_err(|e| format!("Could not create the app data directory: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(items)
+        .map_err(|e| format!("Could not encode Favorite People: {e}"))?;
+    save_atomic_persistence(path, &bytes, "Favorite People")
+}
+
+fn favorites_contains(items: &[SuggestItem], candidate: &SuggestItem) -> bool {
+    let key = (candidate.media_type.as_str(), candidate.id.as_str());
+    items
+        .iter()
+        .any(|item| (item.media_type.as_str(), item.id.as_str()) == key)
+}
+
+fn toggle_favorite_item(items: &mut Vec<SuggestItem>, candidate: &SuggestItem) -> bool {
+    if let Some(position) = items
+        .iter()
+        .position(|item| same_collection_item(item, candidate))
+    {
+        items.remove(position);
+        false
+    } else {
+        items.push(candidate.clone());
+        true
+    }
 }
 
 fn imdb_suggest(query: &str) -> Result<Vec<SuggestItem>, String> {
@@ -261,9 +1440,78 @@ fn imdb_suggest(query: &str) -> Result<Vec<SuggestItem>, String> {
                 .unwrap_or_default(),
             actors: item["s"].as_str().unwrap_or("").to_string(),
             media_type: qid.to_string(),
+            ranked: true,
         });
     }
     Ok(out)
+}
+
+fn imdb_search_query() -> &'static str {
+    r#"query($first:Int!,$query:String!,$types:[String!],$minVotes:Int!){advancedTitleSearch(first:$first,constraints:{titleTextConstraint:{searchTerm:$query},titleTypeConstraint:{anyTitleTypeIds:$types},userRatingsConstraint:{ratingsCountRange:{min:$minVotes}}},sort:{sortBy:POPULARITY,sortOrder:ASC}){edges{node{title{id titleText{text} releaseYear{year} ratingsSummary{aggregateRating voteCount} titleType{id}}}}}}"#
+}
+
+fn imdb_search(query: &str, media_type: &str) -> Result<Vec<SuggestItem>, String> {
+    let types = if media_type == "tv" {
+        vec!["tvSeries", "tvMiniSeries"]
+    } else {
+        vec!["movie"]
+    };
+    let payload = serde_json::json!({
+        "query": imdb_search_query(),
+        "variables": {
+            "first": 100,
+            "query": query,
+            "types": types,
+            "minVotes": 1_000
+        }
+    });
+    let resp = agent()
+        .post("https://caching.graphql.imdb.com/")
+        .set("content-type", "application/json")
+        .set("accept", "application/graphql+json, application/json")
+        .set("origin", "https://www.imdb.com")
+        .set("referer", "https://www.imdb.com/")
+        .set("x-imdb-client-name", "imdb-web-next")
+        .set("x-imdb-user-language", "en-US")
+        .set("x-imdb-user-country", "US")
+        .send_json(&payload)
+        .map_err(|e| e.to_string())?;
+    let body = read_text_response(resp)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("IMDb search parse: {e}"))?;
+    let edges = v["data"]["advancedTitleSearch"]["edges"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "IMDb search returned no results".to_string())?;
+    let mut items = Vec::new();
+    for edge in edges {
+        let title = &edge["node"]["title"];
+        let Some(id) = title["id"].as_str() else {
+            continue;
+        };
+        let Some(name) = title["titleText"]["text"].as_str() else {
+            continue;
+        };
+        let media_type = title["titleType"]["id"].as_str().unwrap_or("movie");
+        if !matches!(media_type, "movie" | "tvSeries" | "tvMiniSeries") {
+            continue;
+        }
+        items.push(SuggestItem {
+            id: id.to_string(),
+            title: name.to_string(),
+            year: title["releaseYear"]["year"]
+                .as_i64()
+                .map(|year| year.to_string())
+                .unwrap_or_default(),
+            actors: title["ratingsSummary"]["aggregateRating"]
+                .as_f64()
+                .map(|rating| format!("IMDb {rating:.1}"))
+                .unwrap_or_default(),
+            media_type: media_type.to_string(),
+            ranked: true,
+        });
+    }
+    Ok(items)
 }
 
 fn urlencoding(s: &str) -> String {
@@ -391,58 +1639,270 @@ fn tmdb_watch_region() -> String {
         .unwrap_or_else(|| "US".to_string())
 }
 
-// Download gallery images to the app's OS cache directory. Slint decodes the
-// local files on the UI thread, while network I/O remains on the worker thread.
-fn download_gallery(urls: &[String], cancellation: Option<(&AtomicU64, u64)>) -> Vec<PathBuf> {
-    let Some(cache_dir) = dirs::cache_dir() else {
-        return Vec::new();
-    };
-    let cache_dir = cache_dir.join("movie-grader").join("images");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
-        return Vec::new();
+const IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const IMAGE_CACHE_MAX_FILES: usize = 512;
+const IMAGE_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+#[derive(Clone)]
+struct DecodedGalleryImage {
+    encoded: Arc<[u8]>,
+}
+
+fn decode_gallery_image(bytes: &[u8]) -> Option<image::RgbImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok().map(image::DynamicImage::into_rgb8)
+}
+
+#[derive(Debug)]
+struct ImageCachePruneReport {
+    removed_bytes: u64,
+    failures: Vec<String>,
+}
+
+fn prune_image_cache_with<F>(
+    dir: &Path,
+    max_bytes: u64,
+    max_files: usize,
+    max_age: Duration,
+    mut remove: F,
+) -> std::io::Result<ImageCachePruneReport>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let entries = std::fs::read_dir(dir)?;
+    let mut files = Vec::new();
+    let mut failures = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push(format!("Could not inspect image cache entry: {error}"));
+                continue;
+            }
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                failures.push(format!(
+                    "Could not inspect {}: {error}",
+                    entry.path().display()
+                ));
+                continue;
+            }
+        };
+        if !metadata.is_file()
+            || entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                != Some("jpg")
+        {
+            continue;
+        }
+        files.push((
+            metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            metadata.len(),
+            entry.path(),
+        ));
+    }
+    files.sort_by_key(|(modified, _, path)| (*modified, path.clone()));
+    let now = SystemTime::now();
+    let mut remaining_bytes: u64 = files.iter().map(|(_, size, _)| *size).sum();
+    let mut remaining_files = files.len();
+    let mut removed_bytes = 0_u64;
+    for (modified, size, path) in files {
+        let expired = now.duration_since(modified).unwrap_or_default() > max_age;
+        if !expired && remaining_files <= max_files && remaining_bytes <= max_bytes {
+            continue;
+        }
+        match remove(&path) {
+            Ok(()) => {
+                remaining_bytes = remaining_bytes.saturating_sub(size);
+                remaining_files = remaining_files.saturating_sub(1);
+                removed_bytes = removed_bytes.saturating_add(size);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Another maintenance pass removed it; its old size is no longer retained.
+                remaining_bytes = remaining_bytes.saturating_sub(size);
+                remaining_files = remaining_files.saturating_sub(1);
+            }
+            Err(error) => failures.push(format!("Could not remove {}: {error}", path.display())),
+        }
+    }
+    Ok(ImageCachePruneReport {
+        removed_bytes,
+        failures,
+    })
+}
+
+fn prune_image_cache(
+    dir: &Path,
+    max_bytes: u64,
+    max_files: usize,
+    max_age: Duration,
+) -> std::io::Result<ImageCachePruneReport> {
+    prune_image_cache_with(dir, max_bytes, max_files, max_age, |path| {
+        std::fs::remove_file(path)
+    })
+}
+
+fn report_cache_prune(report: std::io::Result<ImageCachePruneReport>) {
+    match report {
+        Ok(report) if report.failures.is_empty() => {
+            let _ = report.removed_bytes;
+        }
+        Ok(report) => eprintln!(
+            "warning: image cache bounds could not be fully enforced: {}",
+            report.failures.join("; ")
+        ),
+        Err(error) => eprintln!("warning: could not enumerate image cache: {error}"),
+    }
+}
+
+struct GalleryDownloadResult {
+    images: Arc<[DecodedGalleryImage]>,
+    complete: bool,
+    requested: usize,
+    succeeded: usize,
+}
+
+impl GalleryDownloadResult {
+    fn resumable(&self) -> bool {
+        self.requested > 0 && self.succeeded < self.requested
     }
 
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = urls
-            .iter()
-            .take(6)
-            .map(|url| {
-                scope.spawn(|| {
-                    if cancellation.is_some_and(|(generation, expected)| {
-                        !request_is_current(generation, expected)
-                    }) {
-                        return None;
-                    }
-                    let mut hasher = DefaultHasher::new();
-                    url.hash(&mut hasher);
-                    let path = cache_dir.join(format!("{:016x}.jpg", hasher.finish()));
-                    if !path.exists() {
-                        let response = agent().get(url).call().ok()?;
-                        let content_type = response.header("content-type").unwrap_or_default();
-                        if !content_type.starts_with("image/") {
-                            return None;
-                        }
-                        let bytes =
-                            read_bounded(response.into_reader(), MAX_IMAGE_RESPONSE, "image")
-                                .ok()?;
-                        if cancellation.is_some_and(|(generation, expected)| {
-                            !request_is_current(generation, expected)
-                        }) {
-                            return None;
-                        }
-                        if bytes.is_empty() {
-                            return None;
-                        }
-                        write_cache_atomically(&path, &bytes).ok()?;
-                    }
-                    Some(path)
-                })
-            })
-            .collect();
-        jobs.into_iter()
-            .filter_map(|job| job.join().ok().flatten())
-            .collect()
-    })
+    fn status_message(&self) -> String {
+        if self.complete {
+            "Done".to_string()
+        } else if self.resumable() {
+            format!(
+                "Gallery loaded {}/{} images; it will resume when this topic is reopened.",
+                self.succeeded, self.requested
+            )
+        } else {
+            "Gallery incomplete; it will resume when this topic is reopened.".to_string()
+        }
+    }
+}
+
+// retains only compact encoded data because Slint 1.19 Image values are !Send.
+fn download_gallery(
+    urls: &[String],
+    cancellation: Option<(&AtomicU64, u64)>,
+) -> GalleryDownloadResult {
+    let requested = urls.iter().take(6).count();
+    let Some(cache_dir) = dirs::cache_dir() else {
+        return GalleryDownloadResult {
+            images: Arc::from([]),
+            complete: requested == 0,
+            requested,
+            succeeded: 0,
+        };
+    };
+    let cache_dir = cache_dir.join("movie-grader").join("images");
+    if set_private_dir(&cache_dir).is_err() {
+        return GalleryDownloadResult {
+            images: Arc::from([]),
+            complete: requested == 0,
+            requested,
+            succeeded: 0,
+        };
+    }
+    report_cache_prune(prune_image_cache(
+        &cache_dir,
+        IMAGE_CACHE_MAX_BYTES,
+        IMAGE_CACHE_MAX_FILES,
+        IMAGE_CACHE_MAX_AGE,
+    ));
+
+    let mut images = Vec::new();
+    for url in urls.iter().take(6) {
+        if cancellation
+            .is_some_and(|(generation, expected)| !request_is_current(generation, expected))
+        {
+            break;
+        }
+        let mut hasher = DefaultHasher::new();
+        url.hash(&mut hasher);
+        let path = cache_dir.join(format!("{:016x}.jpg", hasher.finish()));
+        let mut bytes = match read_file_bounded(&path, MAX_IMAGE_RESPONSE) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        if bytes.is_none() {
+            let Ok(response) = agent().get(url).call() else {
+                continue;
+            };
+            let content_type = response.header("content-type").unwrap_or_default();
+            if !content_type.starts_with("image/") {
+                continue;
+            }
+            let Ok(downloaded) = read_bounded(response.into_reader(), MAX_IMAGE_RESPONSE, "image")
+            else {
+                continue;
+            };
+            if downloaded.is_empty()
+                || cancellation
+                    .is_some_and(|(generation, expected)| !request_is_current(generation, expected))
+            {
+                continue;
+            }
+            match write_cache_atomically(&path, &downloaded) {
+                Ok(()) => {}
+                Err(error) if error.committed() => {
+                    eprintln!("warning: image cache committed but durability sync failed");
+                }
+                Err(_) => continue,
+            }
+            bytes = Some(downloaded);
+        }
+        let Some(bytes) = bytes else { continue };
+        let decode_guard = IMAGE_DECODE_LOCK.lock().unwrap();
+        let encoded = decode_gallery_image(&bytes).and_then(|rgb| {
+            let mut resized = image::DynamicImage::ImageRgb8(rgb);
+            if resized.width() > 1600 || resized.height() > 1200 {
+                resized = resized.thumbnail(1600, 1200);
+            }
+            let mut output = std::io::Cursor::new(Vec::new());
+            resized
+                .write_to(&mut output, image::ImageFormat::Jpeg)
+                .ok()?;
+            Some(output.into_inner())
+        });
+        drop(decode_guard);
+        if let Some(encoded) = encoded {
+            images.push(DecodedGalleryImage {
+                encoded: encoded.into(),
+            });
+        }
+        report_cache_prune(prune_image_cache(
+            &cache_dir,
+            IMAGE_CACHE_MAX_BYTES,
+            IMAGE_CACHE_MAX_FILES,
+            IMAGE_CACHE_MAX_AGE,
+        ));
+    }
+    report_cache_prune(prune_image_cache(
+        &cache_dir,
+        IMAGE_CACHE_MAX_BYTES,
+        IMAGE_CACHE_MAX_FILES,
+        IMAGE_CACHE_MAX_AGE,
+    ));
+    let succeeded = images.len();
+    GalleryDownloadResult {
+        images: images.into(),
+        complete: succeeded == requested,
+        requested,
+        succeeded,
+    }
 }
 
 // Parse the {results} array of a TMDB /search/person response into
@@ -452,13 +1912,14 @@ fn parse_tmdb_persons(body: &str) -> Result<Vec<SuggestItem>, String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("TMDB search parse: {e}"))?;
     let mut out = Vec::new();
-    for r in v["results"].as_array().cloned().unwrap_or_default() {
+    for r in v["results"].as_array().into_iter().flatten() {
         out.push(SuggestItem {
             id: r["id"].as_i64().unwrap_or(0).to_string(),
             title: r["name"].as_str().unwrap_or("").to_string(),
             year: String::new(),
             actors: r["known_for_department"].as_str().unwrap_or("").to_string(),
             media_type: "person".to_string(),
+            ranked: true,
         });
     }
     Ok(out)
@@ -487,6 +1948,14 @@ struct FilmEntry {
 
 // The parsed filmography of a TMDB person: acting cast + directed titles.
 #[derive(Clone)]
+struct PreparedFilmographyRow {
+    title: String,
+    detail: String,
+    tmdb_id: String,
+    media_type: String,
+}
+
+#[derive(Clone)]
 struct PersonFilmography {
     name: String,
     department: String,
@@ -494,6 +1963,7 @@ struct PersonFilmography {
     cast: Vec<FilmEntry>,
     directed: Vec<FilmEntry>,
     images: Vec<String>,
+    ready_rows: Vec<PreparedFilmographyRow>,
 }
 
 // Extract the 4-digit year from a movie release_date or TV first_air_date.
@@ -508,11 +1978,9 @@ fn film_year(c: &serde_json::Value) -> String {
 
 // Parse a TMDB /person/{id}?append_to_response=credits payload.
 // Returns (name, department, acting roles, directed titles). Pure: unit-tested.
-fn parse_tmdb_credits(
-    body: &str,
-) -> Result<(String, String, Vec<FilmEntry>, Vec<FilmEntry>), String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("TMDB credits parse: {e}"))?;
+fn parse_tmdb_credits_value(
+    v: &serde_json::Value,
+) -> (String, String, Vec<FilmEntry>, Vec<FilmEntry>) {
     let name = v["name"].as_str().unwrap_or("").to_string();
     let department = v["known_for_department"].as_str().unwrap_or("").to_string();
 
@@ -522,41 +1990,53 @@ fn parse_tmdb_credits(
         &v["credits"]
     };
 
-    let mut cast = Vec::new();
-    for c in credits["cast"].as_array().cloned().unwrap_or_default() {
-        cast.push(FilmEntry {
+    let cast = credits["cast"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| FilmEntry {
             title: c["title"]
                 .as_str()
                 .or_else(|| c["name"].as_str())
                 .unwrap_or("")
                 .to_string(),
-            year: film_year(&c),
+            year: film_year(c),
             role: c["character"].as_str().unwrap_or("").to_string(),
             rating: c["vote_average"].as_f64().unwrap_or(0.0),
             tmdb_id: c["id"].as_i64().unwrap_or(0).to_string(),
             media_type: c["media_type"].as_str().unwrap_or("movie").to_string(),
-        });
-    }
+        })
+        .collect();
 
-    let mut directed = Vec::new();
-    for c in credits["crew"].as_array().cloned().unwrap_or_default() {
-        if c["job"].as_str() == Some("Director") {
-            directed.push(FilmEntry {
-                title: c["title"]
-                    .as_str()
-                    .or_else(|| c["name"].as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                year: film_year(&c),
-                role: "Directed".to_string(),
-                rating: c["vote_average"].as_f64().unwrap_or(0.0),
-                tmdb_id: c["id"].as_i64().unwrap_or(0).to_string(),
-                media_type: c["media_type"].as_str().unwrap_or("movie").to_string(),
-            });
-        }
-    }
+    let directed = credits["crew"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["job"].as_str() == Some("Director"))
+        .map(|c| FilmEntry {
+            title: c["title"]
+                .as_str()
+                .or_else(|| c["name"].as_str())
+                .unwrap_or("")
+                .to_string(),
+            year: film_year(c),
+            role: "Directed".to_string(),
+            rating: c["vote_average"].as_f64().unwrap_or(0.0),
+            tmdb_id: c["id"].as_i64().unwrap_or(0).to_string(),
+            media_type: c["media_type"].as_str().unwrap_or("movie").to_string(),
+        })
+        .collect();
 
-    Ok((name, department, cast, directed))
+    (name, department, cast, directed)
+}
+
+#[cfg(test)]
+fn parse_tmdb_credits(
+    body: &str,
+) -> Result<(String, String, Vec<FilmEntry>, Vec<FilmEntry>), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("TMDB credits parse: {e}"))?;
+    Ok(parse_tmdb_credits_value(&v))
 }
 
 // Fetch a person's filmography from TMDB (key-gated).
@@ -575,15 +2055,18 @@ fn tmdb_person_filmography(tmdb_id: &str) -> Result<PersonFilmography, String> {
         .take(6)
         .map(|path| format!("https://image.tmdb.org/t/p/w500{path}"))
         .collect();
-    let (name, department, cast, directed) = parse_tmdb_credits(&body)?;
-    Ok(PersonFilmography {
+    let (name, department, cast, directed) = parse_tmdb_credits_value(&v);
+    let mut filmography = PersonFilmography {
         name,
         department,
         biography: v["biography"].as_str().unwrap_or("").to_string(),
         cast,
         directed,
         images,
-    })
+        ready_rows: Vec::new(),
+    };
+    filmography.ready_rows = prepare_filmography(&filmography);
+    Ok(filmography)
 }
 
 // Format a filmography as multi-line debug/test text.
@@ -704,6 +2187,7 @@ fn imdb_top_list(media_type: &str, genre: &str) -> Result<Vec<SuggestItem>, Stri
                     "movie"
                 })
                 .to_string(),
+            ranked: true,
         });
     }
     if items.is_empty() {
@@ -1144,7 +2628,7 @@ fn ui_credit(entry: CreditEntry) -> CreditPerson {
     }
 }
 
-fn ui_filmography(person: &PersonFilmography) -> Vec<FilmographyItem> {
+fn prepare_filmography(person: &PersonFilmography) -> Vec<PreparedFilmographyRow> {
     let mut films: Vec<(&FilmEntry, &str)> = person
         .cast
         .iter()
@@ -1156,31 +2640,44 @@ fn ui_filmography(person: &PersonFilmography) -> Vec<FilmographyItem> {
         let b_year = b.year.parse::<i32>().unwrap_or(0);
         b_year.cmp(&a_year).then_with(|| b.title.cmp(&a.title))
     });
-
     films
         .into_iter()
-        .map(|(film, role)| FilmographyItem {
-            title: SharedString::from(format!("{} ({})", film.title, film.year)),
-            detail: SharedString::from(if role == "Acting" && !film.role.is_empty() {
+        .map(|(film, role)| PreparedFilmographyRow {
+            title: format!("{} ({})", film.title, film.year),
+            detail: if role == "Acting" && !film.role.is_empty() {
                 format!("{} · Acting · {:.1}", film.role, film.rating)
             } else {
                 format!("{role} · {:.1}", film.rating)
-            }),
-            tmdb_id: SharedString::from(film.tmdb_id.clone()),
-            media_type: SharedString::from(film.media_type.clone()),
+            },
+            tmdb_id: film.tmdb_id.clone(),
+            media_type: film.media_type.clone(),
         })
         .collect()
 }
 
-fn ui_gallery(paths: Vec<PathBuf>, caption: &str) -> Vec<GalleryImage> {
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let source = slint::Image::load_from_path(Path::new(&path)).ok()?;
-            Some(GalleryImage {
-                source,
-                caption: SharedString::from(caption),
-            })
+fn ui_filmography(person: &PersonFilmography) -> Vec<FilmographyItem> {
+    person
+        .ready_rows
+        .iter()
+        .map(|row| FilmographyItem {
+            title: SharedString::from(row.title.clone()),
+            detail: SharedString::from(row.detail.clone()),
+            tmdb_id: SharedString::from(row.tmdb_id.clone()),
+            media_type: SharedString::from(row.media_type.clone()),
+        })
+        .collect()
+}
+
+fn ui_gallery(images: Arc<[DecodedGalleryImage]>, caption: &str) -> Vec<GalleryImage> {
+    images
+        .iter()
+        .filter_map(|source| {
+            slint::Image::load_from_data(&source.encoded, Some("jpg"))
+                .ok()
+                .map(|source| GalleryImage {
+                    source,
+                    caption: SharedString::from(caption),
+                })
         })
         .collect()
 }
@@ -1320,6 +2817,7 @@ fn tmdb_credit_topic(tmdb_id: &str, media_type: &str) -> Result<SuggestItem, Str
         } else {
             "movie".to_string()
         },
+        ranked: true,
     })
 }
 
@@ -1440,105 +2938,86 @@ fn fetch_all_scores(
     let cancelled = || {
         cancellation.is_some_and(|(generation, expected)| !request_is_current(generation, expected))
     };
-    let (imdb_result, rt_result, mc_result, lb_result, tmdb_result) = std::thread::scope(|scope| {
-        let imdb = scope.spawn(|| {
-            if cancelled() {
-                return ("-".to_string(), "IMDb: request cancelled".to_string());
-            }
-            match imdb_rating(tt_id) {
-                Ok((r, v)) => (format!("{r:.1}/10"), fmt_votes(v)),
-                Err(e) => ("-".to_string(), format!("IMDb: {e}")),
-            }
-        });
-        let rt = scope.spawn(|| {
-            if cancelled() {
-                return ("-".to_string(), "RT: request cancelled".to_string());
-            }
-            let url = rt_resolve(title, year, media_type).ok().flatten();
-            if cancelled() {
-                return ("-".to_string(), "RT: request cancelled".to_string());
-            }
-            match url.and_then(|url| rt_scores(&url).ok()) {
-                Some(s) => {
-                    let cert = if s.certified { "Certified Fresh" } else { "" };
-                    (
-                        s.tomatometer,
-                        format!(
-                            "{cert} {} critics | Audience {}",
-                            s.critic_count, s.audience
-                        )
-                        .trim()
-                        .to_string(),
+    let imdb_result = if cancelled() {
+        ("-".to_string(), "IMDb: request cancelled".to_string())
+    } else {
+        match imdb_rating(tt_id) {
+            Ok((r, v)) => (format!("{r:.1}/10"), fmt_votes(v)),
+            Err(e) => ("-".to_string(), format!("IMDb: {e}")),
+        }
+    };
+    let rt_result = if cancelled() {
+        ("-".to_string(), "RT: request cancelled".to_string())
+    } else {
+        let url = rt_resolve(title, year, media_type).ok().flatten();
+        match url
+            .filter(|_| !cancelled())
+            .and_then(|url| rt_scores(&url).ok())
+        {
+            Some(s) => {
+                let cert = if s.certified { "Certified Fresh" } else { "" };
+                (
+                    s.tomatometer,
+                    format!(
+                        "{cert} {} critics | Audience {}",
+                        s.critic_count, s.audience
                     )
-                }
-                None => ("-".to_string(), "RT: not found".to_string()),
-            }
-        });
-        let mc = scope.spawn(|| {
-            if cancelled() {
-                return ("-".to_string(), "Metacritic: request cancelled".to_string());
-            }
-            let url = mc_resolve(title, year, media_type).ok().flatten();
-            if cancelled() {
-                return ("-".to_string(), "Metacritic: request cancelled".to_string());
-            }
-            match url.and_then(|url| mc_scores(&url).ok()) {
-                Some(s) => (
-                    format!("{}/100", s.metascore),
-                    format!("{} | {} reviews", s.quality, s.review_count),
-                ),
-                None => ("-".to_string(), "Metacritic: not found".to_string()),
-            }
-        });
-        let lb = scope.spawn(|| {
-            if cancelled() {
-                return (
-                    "-".to_string(),
-                    "Letterboxd: request cancelled".to_string(),
-                    Vec::new(),
-                    Vec::new(),
-                );
-            }
-            match lb_resolve(title, year).ok().flatten() {
-                Some(page) => {
-                    let score = lb_scores_from_movie(&page.movie);
-                    let (director, cast) = lb_credits_from_movie(&page.movie);
-                    (
-                        format!("{:.1}/{}", score.rating, score.best),
-                        format!("{} ratings", fmt_votes(score.rating_count)),
-                        director,
-                        cast,
-                    )
-                }
-                None => (
-                    "-".to_string(),
-                    "Letterboxd: not found".to_string(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            }
-        });
-        let tmdb = scope.spawn(|| {
-            if cancelled() {
-                return Err("TMDB: request cancelled".to_string());
-            }
-            if tmdb_api_key().is_ok() {
-                tmdb_title_credits(tt_id, media_type)
-            } else {
-                Err(
-                    "Add TMDB credential in Help > TMDB Settings to load streaming platforms."
-                        .to_string(),
+                    .trim()
+                    .to_string(),
                 )
             }
-        });
+            None => ("-".to_string(), "RT: not found".to_string()),
+        }
+    };
+    let mc_result = if cancelled() {
+        ("-".to_string(), "Metacritic: request cancelled".to_string())
+    } else {
+        let url = mc_resolve(title, year, media_type).ok().flatten();
+        match url
+            .filter(|_| !cancelled())
+            .and_then(|url| mc_scores(&url).ok())
+        {
+            Some(s) => (
+                format!("{}/100", s.metascore),
+                format!("{} | {} reviews", s.quality, s.review_count),
+            ),
+            None => ("-".to_string(), "Metacritic: not found".to_string()),
+        }
+    };
+    let lb_result = if cancelled() {
         (
-            imdb.join().unwrap(),
-            rt.join().unwrap(),
-            mc.join().unwrap(),
-            lb.join().unwrap(),
-            tmdb.join().unwrap(),
+            "-".to_string(),
+            "Letterboxd: request cancelled".to_string(),
+            Vec::new(),
+            Vec::new(),
         )
-    });
+    } else {
+        match lb_resolve(title, year).ok().flatten() {
+            Some(page) => {
+                let score = lb_scores_from_movie(&page.movie);
+                let (director, cast) = lb_credits_from_movie(&page.movie);
+                (
+                    format!("{:.1}/{}", score.rating, score.best),
+                    format!("{} ratings", fmt_votes(score.rating_count)),
+                    director,
+                    cast,
+                )
+            }
+            None => (
+                "-".to_string(),
+                "Letterboxd: not found".to_string(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        }
+    };
+    let tmdb_result = if cancelled() {
+        Err("TMDB: request cancelled".to_string())
+    } else if tmdb_api_key().is_ok() {
+        tmdb_title_credits(tt_id, media_type)
+    } else {
+        Err("Add TMDB credential in Help > TMDB Settings to load streaming platforms.".to_string())
+    };
 
     let (imdb_score, imdb_detail) = imdb_result;
     let (rt_score, rt_detail) = rt_result;
@@ -1582,8 +3061,15 @@ fn fetch_all_scores(
     }
 }
 
-fn clear_topic_ui(ui: &AppWindow, item: &SuggestItem) {
+fn clear_topic_ui(
+    ui: &AppWindow,
+    item: &SuggestItem,
+    watchlist: &[SuggestItem],
+    favorites: &[SuggestItem],
+) {
     let is_person = item.media_type == "person";
+    ui.set_current_in_watchlist(watchlist_contains(watchlist, item));
+    ui.set_current_in_favorites(favorites_contains(favorites, item));
     ui.set_movie_title(SharedString::from(item.title.clone()));
     ui.set_movie_year(SharedString::from(item.year.clone()));
     ui.set_detail_mode(SharedString::from(if is_person {
@@ -1626,11 +3112,15 @@ fn clear_topic_ui(ui: &AppWindow, item: &SuggestItem) {
 enum CachedTopic {
     Title {
         scores: AllScores,
-        gallery_paths: Vec<PathBuf>,
+        gallery_images: Arc<[DecodedGalleryImage]>,
+        gallery_complete: bool,
+        revision: u64,
     },
     Person {
         filmography: PersonFilmography,
-        gallery_paths: Vec<PathBuf>,
+        gallery_images: Arc<[DecodedGalleryImage]>,
+        gallery_complete: bool,
+        revision: u64,
     },
 }
 
@@ -1638,14 +3128,18 @@ fn topic_cache_key(item: &SuggestItem) -> String {
     format!("{}:{}", item.media_type, item.id)
 }
 
-fn apply_person_topic(ui: &AppWindow, f: PersonFilmography, gallery_paths: Vec<PathBuf>) {
+fn apply_person_topic(
+    ui: &AppWindow,
+    f: PersonFilmography,
+    gallery_images: Arc<[DecodedGalleryImage]>,
+) {
     let caption = f.name.clone();
     ui.set_filmography(SharedString::from(format!("{} — {}", f.name, f.department)));
     ui.set_summary(SharedString::from(f.biography.clone()));
     ui.set_streaming_platforms(SharedString::from(""));
     ui.set_filmography_entries(ModelRc::from(Rc::new(VecModel::from(ui_filmography(&f)))));
     ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-        gallery_paths,
+        gallery_images,
         &caption,
     )))));
 }
@@ -1653,7 +3147,7 @@ fn apply_person_topic(ui: &AppWindow, f: PersonFilmography, gallery_paths: Vec<P
 fn apply_title_topic(
     ui: &AppWindow,
     scores: AllScores,
-    gallery_paths: Vec<PathBuf>,
+    gallery_images: Arc<[DecodedGalleryImage]>,
     caption: &str,
 ) {
     ui.set_imdb_score(SharedString::from(scores.imdb_score));
@@ -1677,9 +3171,202 @@ fn apply_title_topic(
         scores.cast.into_iter().map(ui_credit).collect::<Vec<_>>(),
     ))));
     ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-        gallery_paths,
+        gallery_images,
         caption,
     )))));
+}
+
+fn cached_topic_revision(topic: &CachedTopic) -> u64 {
+    match topic {
+        CachedTopic::Person { revision, .. } | CachedTopic::Title { revision, .. } => *revision,
+    }
+}
+
+fn merge_gallery_images(
+    left: &[DecodedGalleryImage],
+    right: &[DecodedGalleryImage],
+) -> Arc<[DecodedGalleryImage]> {
+    let mut images = Vec::new();
+    for image in left.iter().chain(right) {
+        if !images.iter().any(|existing: &DecodedGalleryImage| {
+            existing.encoded.as_ref() == image.encoded.as_ref()
+        }) {
+            images.push(image.clone());
+        }
+    }
+    images.into()
+}
+
+fn merge_cached_topic(existing: CachedTopic, incoming: CachedTopic) -> CachedTopic {
+    match (existing, incoming) {
+        (
+            CachedTopic::Person {
+                filmography: old_filmography,
+                gallery_images: old_images,
+                gallery_complete: old_complete,
+                revision: old_revision,
+            },
+            CachedTopic::Person {
+                filmography: new_filmography,
+                gallery_images: new_images,
+                gallery_complete: new_complete,
+                revision: new_revision,
+            },
+        ) => CachedTopic::Person {
+            filmography: if new_revision >= old_revision {
+                new_filmography
+            } else {
+                old_filmography
+            },
+            gallery_images: merge_gallery_images(&old_images, &new_images),
+            gallery_complete: old_complete || new_complete,
+            revision: old_revision.max(new_revision),
+        },
+        (
+            CachedTopic::Title {
+                scores: old_scores,
+                gallery_images: old_images,
+                gallery_complete: old_complete,
+                revision: old_revision,
+            },
+            CachedTopic::Title {
+                scores: new_scores,
+                gallery_images: new_images,
+                gallery_complete: new_complete,
+                revision: new_revision,
+            },
+        ) => CachedTopic::Title {
+            scores: if new_revision >= old_revision {
+                new_scores
+            } else {
+                old_scores
+            },
+            gallery_images: merge_gallery_images(&old_images, &new_images),
+            gallery_complete: old_complete || new_complete,
+            revision: old_revision.max(new_revision),
+        },
+        (_, incoming) => incoming,
+    }
+}
+
+fn insert_cached_topic(
+    cache: &Arc<Mutex<BoundedCache<String, CachedTopic>>>,
+    key: String,
+    incoming: CachedTopic,
+) {
+    let mut cache = cache.lock().unwrap();
+    let incoming_revision = cached_topic_revision(&incoming);
+    let merged = match cache.get_cloned(&key) {
+        Some(existing) => merge_cached_topic(existing, incoming),
+        None => incoming,
+    };
+    debug_assert!(cached_topic_revision(&merged) >= incoming_revision);
+    cache.insert(key, merged);
+}
+
+fn cached_topic_gallery_complete(topic: &CachedTopic) -> bool {
+    match topic {
+        CachedTopic::Person {
+            gallery_complete, ..
+        }
+        | CachedTopic::Title {
+            gallery_complete, ..
+        } => *gallery_complete,
+    }
+}
+
+fn queue_cached_topic_gallery(
+    ui_weak: slint::Weak<AppWindow>,
+    cached: CachedTopic,
+    cache_key: String,
+    topic_cache: Arc<Mutex<BoundedCache<String, CachedTopic>>>,
+    topic_generation: Arc<AtomicU64>,
+    generation: u64,
+    caption: String,
+) -> bool {
+    let failure_generation = topic_generation.clone();
+    let queue_ui = ui_weak.clone();
+    let queued_generation = topic_generation.clone();
+    let queued = match cached {
+        CachedTopic::Person {
+            gallery_complete: true,
+            ..
+        } => return true,
+        CachedTopic::Person {
+            filmography,
+            gallery_complete: false,
+            ..
+        } => spawn_worker_job(Some((queued_generation, generation)), move || {
+            let result =
+                download_gallery(&filmography.images, Some((&topic_generation, generation)));
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Person {
+                    filmography: filmography.clone(),
+                    gallery_images: result.images.clone(),
+                    gallery_complete: result.complete,
+                    revision: generation,
+                },
+            );
+            let gallery_status = result.status_message();
+            let gallery_images = result.images.clone();
+            invoke_event_loop_or_report("background topic completion", move || {
+                if !request_is_current(&topic_generation, generation) {
+                    return;
+                }
+                let Some(ui) = ui_weak.upgrade() else { return };
+                ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
+                    gallery_images,
+                    &filmography.name,
+                )))));
+                ui.set_status_text(SharedString::from(gallery_status));
+            });
+        }),
+        CachedTopic::Title {
+            gallery_complete: true,
+            ..
+        } => return true,
+        CachedTopic::Title {
+            scores,
+            gallery_complete: false,
+            ..
+        } => spawn_worker_job(Some((queued_generation, generation)), move || {
+            let result = download_gallery(&scores.images, Some((&topic_generation, generation)));
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Title {
+                    scores: scores.clone(),
+                    gallery_images: result.images.clone(),
+                    gallery_complete: result.complete,
+                    revision: generation,
+                },
+            );
+            let gallery_status = result.status_message();
+            let gallery_images = result.images.clone();
+            invoke_event_loop_or_report("background topic completion", move || {
+                if !request_is_current(&topic_generation, generation) {
+                    return;
+                }
+                let Some(ui) = ui_weak.upgrade() else { return };
+                ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
+                    gallery_images,
+                    &caption,
+                )))));
+                ui.set_status_text(SharedString::from(gallery_status));
+            });
+        }),
+    };
+    if !queued {
+        report_worker_queue_full(
+            &queue_ui,
+            &failure_generation,
+            generation,
+            "Gallery could not resume: background work queue is full. Details remain available.",
+        );
+    }
+    queued
 }
 
 fn load_topic(
@@ -1687,43 +3374,67 @@ fn load_topic(
     item: SuggestItem,
     topic_cache: Arc<Mutex<BoundedCache<String, CachedTopic>>>,
     topic_generation: Arc<AtomicU64>,
+    watchlist: Arc<Mutex<Vec<SuggestItem>>>,
+    favorites: Arc<Mutex<Vec<SuggestItem>>>,
 ) {
     let generation = topic_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(ui) = ui_weak.upgrade() else { return };
-    clear_topic_ui(&ui, &item);
+    clear_topic_ui(
+        &ui,
+        &item,
+        &watchlist.lock().unwrap(),
+        &favorites.lock().unwrap(),
+    );
     let cache_key = topic_cache_key(&item);
-    if let Some(cached) = topic_cache.lock().unwrap().get_cloned(&cache_key) {
-        match cached {
+    let cached = topic_cache.lock().unwrap().get_cloned(&cache_key);
+    if let Some(cached) = cached {
+        let gallery_complete = cached_topic_gallery_complete(&cached);
+        match cached.clone() {
             CachedTopic::Person {
                 filmography,
-                gallery_paths,
+                gallery_images,
+                ..
             } => {
-                apply_person_topic(&ui, filmography, gallery_paths);
+                apply_person_topic(&ui, filmography, gallery_images);
             }
             CachedTopic::Title {
                 scores,
-                gallery_paths,
+                gallery_images,
+                ..
             } => {
-                apply_title_topic(&ui, scores, gallery_paths, &item.title);
+                apply_title_topic(&ui, scores, gallery_images, &item.title);
             }
         }
         ui.set_loading(false);
-        ui.set_status_text(SharedString::from("Loaded from cache"));
+        if gallery_complete {
+            ui.set_status_text(SharedString::from("Loaded from cache"));
+        } else {
+            ui.set_status_text(SharedString::from("Details loaded; resuming gallery..."));
+            drop(ui);
+            queue_cached_topic_gallery(
+                ui_weak.clone(),
+                cached,
+                cache_key,
+                topic_cache,
+                topic_generation,
+                generation,
+                item.title,
+            );
+        }
         return;
     }
     drop(ui);
 
-    std::thread::spawn(move || {
-        let _permit = acquire_worker_slot();
+    let queue_ui = ui_weak.clone();
+    let failure_generation = topic_generation.clone();
+    let queued_generation = topic_generation.clone();
+    if !spawn_worker_job(Some((queued_generation, generation)), move || {
         if item.media_type == "person" {
             let result = tmdb_person_filmography(&item.id);
-            if !request_is_current(&topic_generation, generation) {
-                return;
-            }
             let f = match result {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = slint::invoke_from_event_loop(move || {
+                    invoke_event_loop_or_report("background topic completion", move || {
                         if !request_is_current(&topic_generation, generation) {
                             return;
                         }
@@ -1738,46 +3449,59 @@ fn load_topic(
                 }
             };
 
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Person {
+                    filmography: f.clone(),
+                    gallery_images: Arc::from([]),
+                    gallery_complete: false,
+                    revision: generation,
+                },
+            );
+            if !request_is_current(&topic_generation, generation) {
+                return;
+            }
             let first_ui = ui_weak.clone();
             let first_generation = topic_generation.clone();
             let first_filmography = f.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            invoke_event_loop_or_report("background topic completion", move || {
                 if !request_is_current(&first_generation, generation) {
                     return;
                 }
                 let Some(ui) = first_ui.upgrade() else { return };
-                apply_person_topic(&ui, first_filmography, Vec::new());
+                apply_person_topic(&ui, first_filmography, Arc::from([]));
                 ui.set_loading(false);
                 ui.set_status_text(SharedString::from("Details loaded; loading gallery..."));
             });
 
-            let gallery_paths = download_gallery(&f.images, Some((&topic_generation, generation)));
-            if !request_is_current(&topic_generation, generation) {
-                return;
-            }
+            let gallery_result = download_gallery(&f.images, Some((&topic_generation, generation)));
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Person {
+                    filmography: f.clone(),
+                    gallery_images: gallery_result.images.clone(),
+                    gallery_complete: gallery_result.complete,
+                    revision: generation,
+                },
+            );
+            let gallery_status = gallery_result.status_message();
+            let gallery_images = gallery_result.images.clone();
             let gallery_ui = ui_weak.clone();
-            let gallery_cache = topic_cache.clone();
             let gallery_generation = topic_generation.clone();
-            let gallery_key = cache_key.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            invoke_event_loop_or_report("background topic completion", move || {
                 if !request_is_current(&gallery_generation, generation) {
                     return;
                 }
                 let Some(ui) = gallery_ui.upgrade() else {
                     return;
                 };
-                gallery_cache.lock().unwrap().insert(
-                    gallery_key,
-                    CachedTopic::Person {
-                        filmography: f.clone(),
-                        gallery_paths: gallery_paths.clone(),
-                    },
-                );
                 ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-                    gallery_paths,
+                    gallery_images,
                     &f.name,
                 )))));
-                ui.set_status_text(SharedString::from("Done"));
+                ui.set_status_text(SharedString::from(gallery_status));
             });
         } else {
             let scores = fetch_all_scores(
@@ -1787,6 +3511,16 @@ fn load_topic(
                 &item.media_type,
                 Some((&topic_generation, generation)),
             );
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Title {
+                    scores: scores.clone(),
+                    gallery_images: Arc::from([]),
+                    gallery_complete: false,
+                    revision: generation,
+                },
+            );
             if !request_is_current(&topic_generation, generation) {
                 return;
             }
@@ -1795,58 +3529,86 @@ fn load_topic(
             let first_generation = topic_generation.clone();
             let first_scores = scores.clone();
             let first_caption = gallery_caption.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            invoke_event_loop_or_report("background topic completion", move || {
                 if !request_is_current(&first_generation, generation) {
                     return;
                 }
                 let Some(ui) = first_ui.upgrade() else { return };
-                apply_title_topic(&ui, first_scores, Vec::new(), &first_caption);
+                apply_title_topic(&ui, first_scores, Arc::from([]), &first_caption);
                 ui.set_loading(false);
                 ui.set_status_text(SharedString::from("Ratings loaded; loading gallery..."));
             });
 
-            let gallery_paths =
+            let gallery_result =
                 download_gallery(&scores.images, Some((&topic_generation, generation)));
-            if !request_is_current(&topic_generation, generation) {
-                return;
-            }
+            insert_cached_topic(
+                &topic_cache,
+                cache_key.clone(),
+                CachedTopic::Title {
+                    scores: scores.clone(),
+                    gallery_images: gallery_result.images.clone(),
+                    gallery_complete: gallery_result.complete,
+                    revision: generation,
+                },
+            );
+            let gallery_status = gallery_result.status_message();
+            let gallery_images = gallery_result.images.clone();
             let gallery_ui = ui_weak.clone();
-            let gallery_cache = topic_cache.clone();
             let gallery_generation = topic_generation.clone();
-            let gallery_key = cache_key.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            invoke_event_loop_or_report("background topic completion", move || {
                 if !request_is_current(&gallery_generation, generation) {
                     return;
                 }
                 let Some(ui) = gallery_ui.upgrade() else {
                     return;
                 };
-                gallery_cache.lock().unwrap().insert(
-                    gallery_key,
-                    CachedTopic::Title {
-                        scores: scores.clone(),
-                        gallery_paths: gallery_paths.clone(),
-                    },
-                );
                 ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-                    gallery_paths,
+                    gallery_images,
                     &gallery_caption,
                 )))));
-                ui.set_status_text(SharedString::from("Done"));
+                ui.set_status_text(SharedString::from(gallery_status));
             });
         }
-    });
+    }) {
+        report_worker_queue_full(
+            &queue_ui,
+            &failure_generation,
+            generation,
+            "Could not load details: background work queue is full. Try again.",
+        );
+    }
 }
 
-fn publish_search_results(ui: &AppWindow, items: &[SuggestItem], mode: &str, cached: bool) {
+fn publish_search_results(
+    ui: &AppWindow,
+    items: &[SuggestItem],
+    mode: &str,
+    cached: bool,
+    watchlist: &[SuggestItem],
+    favorites: &[SuggestItem],
+) {
+    let mut ranked_count = 0;
+    let watchlist_index = collection_index(watchlist);
+    let favorites_index = collection_index(favorites);
     let candidates: Vec<Candidate> = items
         .iter()
-        .map(|it| Candidate {
-            id: SharedString::from(it.id.clone()),
-            title: SharedString::from(it.title.clone()),
-            year: SharedString::from(it.year.clone()),
-            actors: SharedString::from(it.actors.clone()),
-            media_type: SharedString::from(it.media_type.clone()),
+        .map(|it| {
+            let rank = if mode == "watchlist" && it.ranked {
+                ranked_count += 1;
+                ranked_count
+            } else {
+                0
+            };
+            Candidate {
+                id: SharedString::from(it.id.clone()),
+                title: SharedString::from(it.title.clone()),
+                year: SharedString::from(it.year.clone()),
+                actors: SharedString::from(it.actors.clone()),
+                media_type: SharedString::from(it.media_type.clone()),
+                in_watchlist: watchlist_index.contains(&(it.media_type.as_str(), it.id.as_str())),
+                in_favorites: favorites_index.contains(&(it.media_type.as_str(), it.id.as_str())),
+                rank,
+            }
         })
         .collect();
     let noun = if mode == "person" {
@@ -1889,6 +3651,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Debug helper: verify the complete movie/TV search result set without opening the GUI.
+    //   movie-grader --search-test "star wars" movie
+    if args.first().map(|s| s == "--search-test").unwrap_or(false) {
+        let query = args.get(1).map(|s| s.as_str()).unwrap_or("star wars");
+        let mode = args.get(2).map(|s| s.as_str()).unwrap_or("movie");
+        let items = imdb_search(query, mode)?;
+        println!("{mode} candidates for {query:?}: {}", items.len());
+        for (index, item) in items.iter().enumerate() {
+            println!(
+                "  [{index}] {} ({}) [{}] {}",
+                item.title, item.year, item.media_type, item.actors
+            );
+        }
+        return Ok(());
+    }
+
     // Debug helper: run the FULL pipeline (IMDb suggest -> pick first match ->
     // fetch all four sources) for a query, without the GUI.
     //   movie-grader --full-test "Inception"
@@ -1899,7 +3677,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let items = if mode == "person" {
             tmdb_person_search(query)?
         } else {
-            filter_by_mode(&imdb_suggest(query)?, mode)
+            imdb_search(query, mode)?
         };
         if items.is_empty() {
             println!("no {mode} candidates for {query:?}");
@@ -1983,8 +3761,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(
         Vec::<GalleryImage>::new(),
     ))));
-    ui.set_font_scale(1.5);
-    ui.set_font_scale_label(SharedString::from("150%"));
+    let settings_file = settings_path()?;
+    let (settings, save_settings_on_exit) = match load_settings(&settings_file) {
+        Ok(Some(settings)) => (settings, true),
+        Ok(None) => (UserSettings::default(), true),
+        Err(error) => {
+            ui.set_status_text(SharedString::from(error));
+            (UserSettings::default(), false)
+        }
+    };
+    ui.set_font_scale(settings.font_scale as f32);
+    ui.set_font_scale_label(SharedString::from(format!(
+        "{}%",
+        (settings.font_scale * 100.0).round() as i32
+    )));
+    if settings.left_panel_width > 0.0 {
+        ui.set_left_panel_width(settings.left_panel_width as f32);
+    }
+
+    // The watch list is local app data; titles are persisted by stable provider id and media type.
+    let watchlist_file = watchlist_path()?;
+    let initial_watchlist = match load_watchlist(&watchlist_file) {
+        Ok(items) => items,
+        Err(error) => {
+            ui.set_status_text(SharedString::from(error));
+            Vec::new()
+        }
+    };
+    let watchlist = Arc::new(Mutex::new(initial_watchlist));
+
+    let favorites_file = favorites_path()?;
+    let initial_favorites = match load_favorites(&favorites_file) {
+        Ok(items) => items,
+        Err(error) => {
+            ui.set_status_text(SharedString::from(error));
+            Vec::new()
+        }
+    };
+    let favorites = Arc::new(Mutex::new(initial_favorites));
 
     // Search and fully-rendered topic data stay in memory for instant back/forth navigation.
     let suggest_cache: Arc<Mutex<Vec<SuggestItem>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2006,6 +3820,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let search_results_cache = search_results_cache.clone();
         let person_lookup_cache = person_lookup_cache.clone();
         let request_generation = request_generation.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_search(move |query, mode| {
             let query = query.to_string();
             if query.trim().is_empty() {
@@ -2025,7 +3841,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(items) = search_results_cache.lock().unwrap().get_cloned(&cache_key) {
                 if let Some(ui) = ui_weak.upgrade() {
                     *suggest_cache.lock().unwrap() = items.clone();
-                    publish_search_results(&ui, &items, &mode, true);
+                    publish_search_results(
+                        &ui,
+                        &items,
+                        &mode,
+                        true,
+                        &watchlist.lock().unwrap(),
+                        &favorites.lock().unwrap(),
+                    );
                 }
                 return;
             }
@@ -2044,18 +3867,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ui_weak.upgrade().expect("AppWindow gone").set_loading(true);
             let ui = ui_weak.clone();
+            let queue_ui = ui.clone();
             let suggest_cache = suggest_cache.clone();
             let search_results_cache = search_results_cache.clone();
             let person_lookup_cache = person_lookup_cache.clone();
             let request_generation = request_generation.clone();
-            std::thread::spawn(move || {
-                let _permit = acquire_worker_slot();
+            let failure_generation = request_generation.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let queued_generation = request_generation.clone();
+            if !spawn_worker_job(Some((queued_generation, generation)), move || {
                 let result = if mode == "person" {
                     tmdb_person_search(&query)
                 } else {
-                    imdb_suggest(&query).map(|items| filter_by_mode(&items, &mode))
+                    imdb_search(&query, &mode).or_else(|_| {
+                        imdb_suggest(&query).map(|items| filter_by_mode(&items, &mode))
+                    })
                 };
-                let _ = slint::invoke_from_event_loop(move || {
+                invoke_event_loop_or_report("background topic completion", move || {
                     if request_generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -2073,7 +3902,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             *suggest_cache.lock().unwrap() = items.clone();
-                            publish_search_results(&ui, &items, &mode, false);
+                            publish_search_results(
+                                &ui,
+                                &items,
+                                &mode,
+                                false,
+                                &watchlist.lock().unwrap(),
+                                &favorites.lock().unwrap(),
+                            );
                         }
                         Err(e) => {
                             ui.set_status_text(SharedString::from(format!("Search failed: {e}")));
@@ -2081,7 +3917,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 });
-            });
+            }) {
+                report_worker_queue_full(
+                    &queue_ui,
+                    &failure_generation,
+                    generation,
+                    "Search could not start: background work queue is full. Try again.",
+                );
+            }
         });
     }
 
@@ -2093,6 +3936,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let suggest_cache = suggest_cache.clone();
         let search_results_cache = search_results_cache.clone();
         let request_generation = request_generation.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_top_list(move |media, genre| {
             let media = media.to_string();
             let genre = genre.to_string();
@@ -2115,7 +3960,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(items) = search_results_cache.lock().unwrap().get_cloned(&cache_key) {
                 if let Some(ui) = ui_weak.upgrade() {
                     *suggest_cache.lock().unwrap() = items.clone();
-                    publish_search_results(&ui, &items, &media, true);
+                    publish_search_results(
+                        &ui,
+                        &items,
+                        &media,
+                        true,
+                        &watchlist.lock().unwrap(),
+                        &favorites.lock().unwrap(),
+                    );
                 }
                 return;
             }
@@ -2124,13 +3976,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_status_text(SharedString::from("Loading top list..."));
             }
             let ui = ui_weak.clone();
+            let queue_ui = ui.clone();
             let suggest_cache = suggest_cache.clone();
             let search_results_cache = search_results_cache.clone();
             let request_generation = request_generation.clone();
-            std::thread::spawn(move || {
-                let _permit = acquire_worker_slot();
+            let failure_generation = request_generation.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let queued_generation = request_generation.clone();
+            if !spawn_worker_job(Some((queued_generation, generation)), move || {
                 let result = imdb_top_list(&media, &genre);
-                let _ = slint::invoke_from_event_loop(move || {
+                invoke_event_loop_or_report("background topic completion", move || {
                     if request_generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -2142,7 +3998,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .unwrap()
                                 .insert(cache_key, items.clone());
                             *suggest_cache.lock().unwrap() = items.clone();
-                            publish_search_results(&ui, &items, &media, false);
+                            publish_search_results(
+                                &ui,
+                                &items,
+                                &media,
+                                false,
+                                &watchlist.lock().unwrap(),
+                                &favorites.lock().unwrap(),
+                            );
                         }
                         Err(e) => {
                             ui.set_loading(false);
@@ -2150,7 +4013,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 });
-            });
+            }) {
+                report_worker_queue_full(
+                    &queue_ui,
+                    &failure_generation,
+                    generation,
+                    "Top list could not start: background work queue is full. Try again.",
+                );
+            }
         });
     }
 
@@ -2161,6 +4031,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current = current_topic.clone();
         let topic_cache = topic_cache.clone();
         let topic_generation = topic_generation.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_pick_candidate(move |index| {
             let index = index as usize;
             let item = suggest_cache.lock().unwrap().get(index).cloned();
@@ -2178,6 +4050,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 item,
                 topic_cache.clone(),
                 topic_generation.clone(),
+                watchlist.clone(),
+                favorites.clone(),
             );
         });
     }
@@ -2190,6 +4064,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let topic_cache = topic_cache.clone();
         let topic_generation = topic_generation.clone();
         let person_lookup_cache = person_lookup_cache.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_click_person(move |name, tmdb_id| {
             let name = name.to_string();
             let tmdb_id = tmdb_id.to_string();
@@ -2204,6 +4080,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     year: String::new(),
                     actors: String::new(),
                     media_type: "person".to_string(),
+                    ranked: true,
                 })
             } else {
                 person_lookup_cache.lock().unwrap().get_cloned(&lookup_key)
@@ -2226,6 +4103,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     person,
                     topic_cache.clone(),
                     topic_generation.clone(),
+                    watchlist.clone(),
+                    favorites.clone(),
                 );
                 return;
             }
@@ -2235,20 +4114,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_status_text(SharedString::from("Finding person..."));
             }
             let ui_for_result = ui_click.clone();
+            let queue_ui = ui_for_result.clone();
             let history = history.clone();
             let current = current.clone();
             let topic_cache = topic_cache.clone();
             let topic_generation = topic_generation.clone();
+            let failure_generation = topic_generation.clone();
             let person_lookup_cache = person_lookup_cache.clone();
-            std::thread::spawn(move || {
-                let _permit = acquire_worker_slot();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let queued_generation = topic_generation.clone();
+            if !spawn_worker_job(Some((queued_generation, generation)), move || {
                 let result = tmdb_person_search(&name).and_then(|matches| {
                     matches
                         .into_iter()
                         .next()
                         .ok_or_else(|| "No TMDB person matched that name".to_string())
                 });
-                let _ = slint::invoke_from_event_loop(move || {
+                invoke_event_loop_or_report("background topic completion", move || {
                     if topic_generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -2272,6 +4155,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 person,
                                 topic_cache.clone(),
                                 topic_generation.clone(),
+                                watchlist.clone(),
+                                favorites.clone(),
                             );
                         }
                         Err(e) => {
@@ -2282,7 +4167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 });
-            });
+            }) {
+                report_worker_queue_full(
+                    &queue_ui,
+                    &failure_generation,
+                    generation,
+                    "Person search could not start: background work queue is full. Try again.",
+                );
+            }
         });
     }
 
@@ -2292,12 +4184,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current = current_topic.clone();
         let topic_cache = topic_cache.clone();
         let topic_generation = topic_generation.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_click_credit(move |tmdb_id, media_type| {
             let ui = ui_credit.clone();
+            let queue_ui = ui.clone();
             let history = history.clone();
             let current = current.clone();
             let topic_cache = topic_cache.clone();
             let topic_generation = topic_generation.clone();
+            let failure_generation = topic_generation.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
             let tmdb_id = tmdb_id.to_string();
             let media_type = media_type.to_string();
             let generation = topic_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2305,10 +4203,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_loading(true);
                 window.set_status_text(SharedString::from("Loading selected credit..."));
             }
-            std::thread::spawn(move || {
-                let _permit = acquire_worker_slot();
+            let queued_generation = topic_generation.clone();
+            if !spawn_worker_job(Some((queued_generation, generation)), move || {
                 let result = tmdb_credit_topic(&tmdb_id, &media_type);
-                let _ = slint::invoke_from_event_loop(move || {
+                invoke_event_loop_or_report("background topic completion", move || {
                     if topic_generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -2322,7 +4220,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 window.set_can_go_back(true);
                                 window.set_selected_index(-1);
                             }
-                            load_topic(ui, topic, topic_cache.clone(), topic_generation.clone());
+                            load_topic(
+                                ui,
+                                topic,
+                                topic_cache.clone(),
+                                topic_generation.clone(),
+                                watchlist.clone(),
+                                favorites.clone(),
+                            );
                         }
                         Err(e) => {
                             if let Some(window) = ui.upgrade() {
@@ -2334,7 +4239,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 });
-            });
+            }) {
+                report_worker_queue_full(
+                    &queue_ui,
+                    &failure_generation,
+                    generation,
+                    "Selected credit could not load: background work queue is full. Try again.",
+                );
+            }
         });
     }
 
@@ -2344,6 +4256,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current = current_topic.clone();
         let topic_cache = topic_cache.clone();
         let topic_generation = topic_generation.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
         ui.on_go_back(move || {
             let previous = history.lock().unwrap().pop();
             let Some(previous) = previous else { return };
@@ -2357,6 +4271,549 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 previous,
                 topic_cache.clone(),
                 topic_generation.clone(),
+                watchlist.clone(),
+                favorites.clone(),
+            );
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let request_generation = request_generation.clone();
+        ui.on_show_watchlist(move || {
+            request_generation.fetch_add(1, Ordering::SeqCst);
+            let items = watchlist.lock().unwrap().clone();
+            *suggest_cache.lock().unwrap() = items.clone();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_query_text(SharedString::from(""));
+                ui.set_results_title(SharedString::from("My Watch List"));
+                publish_search_results(
+                    &ui,
+                    &items,
+                    "watchlist",
+                    false,
+                    &items,
+                    &favorites.lock().unwrap(),
+                );
+                ui.set_status_text(SharedString::from(format!(
+                    "{} title(s) in My Watch List",
+                    items.len()
+                )));
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let watchlist_file = watchlist_file.clone();
+        ui.on_move_watchlist_candidate(move |index, delta| {
+            let ui = ui_weak.clone();
+            let watchlist = watchlist.clone();
+            let suggest_cache = suggest_cache.clone();
+            let favorites = favorites.clone();
+            let watchlist_file = watchlist_file.clone();
+            let dispatch_ui = ui.clone();
+            spawn_persistence_job_visible(
+                &dispatch_ui,
+                "Could not save Watch List order",
+                move || {
+                    let result = mutate_collection_file(
+                        &watchlist_file,
+                        load_watchlist,
+                        save_watchlist,
+                        |items| move_watchlist_item(items, index as usize, delta),
+                    );
+                    let operation_error = result.as_ref().err().cloned();
+                    dispatch_persistence_completion(
+                        "Watch List order",
+                        operation_error,
+                        move || match result {
+                            Ok(outcome) if outcome.changed => {
+                                let Some(ui) = ui.upgrade() else { return };
+                                *watchlist.lock().unwrap() = outcome.items.clone();
+                                *suggest_cache.lock().unwrap() = outcome.items.clone();
+                                publish_search_results(
+                                    &ui,
+                                    &outcome.items,
+                                    "watchlist",
+                                    false,
+                                    &outcome.items,
+                                    &favorites.lock().unwrap(),
+                                );
+                                ui.set_status_text(SharedString::from(
+                                    outcome
+                                        .warning
+                                        .unwrap_or_else(|| "Watch List order saved".to_string()),
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                if let Some(ui) = ui.upgrade() {
+                                    ui.set_status_text(SharedString::from(error));
+                                }
+                            }
+                        },
+                    )
+                },
+            );
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let current = current_topic.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let watchlist_file = watchlist_file.clone();
+        ui.on_toggle_watchlist_candidate(move |index| {
+            let index = index as usize;
+            let Some(item) = suggest_cache.lock().unwrap().get(index).cloned() else {
+                return;
+            };
+            if item.media_type == "person" {
+                return;
+            }
+            let ui = ui_weak.clone();
+            let suggest_cache = suggest_cache.clone();
+            let current = current.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let watchlist_file = watchlist_file.clone();
+            let dispatch_ui = ui.clone();
+            spawn_persistence_job_visible(
+                &dispatch_ui,
+                "Could not update My Watch List",
+                move || {
+                    let mut added = false;
+                    let result = mutate_collection_file(
+                        &watchlist_file,
+                        load_watchlist,
+                        save_watchlist,
+                        |items| {
+                            added = toggle_watchlist_item(items, &item);
+                            true
+                        },
+                    );
+                    let operation_error = result.as_ref().err().cloned();
+                    dispatch_persistence_completion(
+                        "Watch List update",
+                        operation_error,
+                        move || {
+                            let outcome = match result {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    if let Some(ui) = ui.upgrade() {
+                                        ui.set_status_text(SharedString::from(error));
+                                    }
+                                    return;
+                                }
+                            };
+                            if !outcome.changed {
+                                return;
+                            }
+                            let updated = outcome.items;
+                            let warning = outcome.warning;
+                            let Some(window) = ui.upgrade() else { return };
+                            *watchlist.lock().unwrap() = updated.clone();
+                            if let Some(warning) = warning.as_ref() {
+                                window.set_status_text(SharedString::from(warning.clone()));
+                            }
+                            if current
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|current_item| {
+                                    same_collection_item(current_item, &item)
+                                })
+                            {
+                                window.set_current_in_watchlist(added);
+                            }
+                            let is_watchlist =
+                                window.get_results_title().as_str() == "My Watch List";
+                            if !is_watchlist {
+                                if !suggest_cache
+                                    .lock()
+                                    .unwrap()
+                                    .get(index)
+                                    .is_some_and(|visible| same_collection_item(visible, &item))
+                                {
+                                    return;
+                                }
+                                let candidates = window.get_candidates();
+                                if let Some(mut candidate) = candidates.row_data(index) {
+                                    candidate.in_watchlist = added;
+                                    candidates.set_row_data(index, candidate);
+                                }
+                                if warning.is_none() {
+                                    window.set_status_text(SharedString::from(if added {
+                                        format!("Added {} to My Watch List", item.title)
+                                    } else {
+                                        format!("Removed {} from My Watch List", item.title)
+                                    }));
+                                }
+                                return;
+                            }
+                            let visible = if is_watchlist {
+                                *suggest_cache.lock().unwrap() = updated.clone();
+                                updated.clone()
+                            } else {
+                                suggest_cache.lock().unwrap().clone()
+                            };
+                            publish_search_results(
+                                &window,
+                                &visible,
+                                if is_watchlist { "watchlist" } else { "movie" },
+                                false,
+                                &updated,
+                                &favorites.lock().unwrap(),
+                            );
+                            if warning.is_none() {
+                                window.set_status_text(SharedString::from(if added {
+                                    format!("Added {} to My Watch List", item.title)
+                                } else {
+                                    format!("Removed {} from My Watch List", item.title)
+                                }));
+                            }
+                        },
+                    )
+                },
+            );
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let current = current_topic.clone();
+        let suggest_cache = suggest_cache.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let watchlist_file = watchlist_file.clone();
+        ui.on_toggle_current_watchlist(move || {
+            let Some(item) = current.lock().unwrap().clone() else {
+                return;
+            };
+            if item.media_type == "person" {
+                return;
+            }
+            let ui = ui_weak.clone();
+            let suggest_cache = suggest_cache.clone();
+            let current = current.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let watchlist_file = watchlist_file.clone();
+            let dispatch_ui = ui.clone();
+            if let Err(error) = spawn_persistence_job(move || {
+                let mut added = false;
+                let result = mutate_collection_file(
+                    &watchlist_file,
+                    load_watchlist,
+                    save_watchlist,
+                    |items| {
+                        added = toggle_watchlist_item(items, &item);
+                        true
+                    },
+                );
+                let operation_error = result.as_ref().err().cloned();
+                dispatch_persistence_completion("Watch List update", operation_error, move || {
+                    let outcome = match result {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.set_status_text(SharedString::from(error));
+                            }
+                            return;
+                        }
+                    };
+                    if !outcome.changed {
+                        return;
+                    }
+                    let updated = outcome.items;
+                    let warning = outcome.warning;
+                    let Some(window) = ui.upgrade() else { return };
+                    *watchlist.lock().unwrap() = updated.clone();
+                    if let Some(warning) = warning.as_ref() {
+                        window.set_status_text(SharedString::from(warning.clone()));
+                    }
+                    let current = current.lock().unwrap();
+                    if completion_matches_current_topic(current.as_ref(), &item) {
+                        window.set_current_in_watchlist(added);
+                    }
+                    let is_watchlist = window.get_results_title().as_str() == "My Watch List";
+                    let visible = if is_watchlist {
+                        *suggest_cache.lock().unwrap() = updated.clone();
+                        updated.clone()
+                    } else {
+                        suggest_cache.lock().unwrap().clone()
+                    };
+                    publish_search_results(
+                        &window,
+                        &visible,
+                        if is_watchlist { "watchlist" } else { "movie" },
+                        false,
+                        &updated,
+                        &favorites.lock().unwrap(),
+                    );
+                    if warning.is_none() {
+                        window.set_status_text(SharedString::from(if added {
+                            format!("Added {} to My Watch List", item.title)
+                        } else {
+                            format!("Removed {} from My Watch List", item.title)
+                        }));
+                    }
+                })
+            }) {
+                eprintln!("error: {error}");
+                if let Some(window) = dispatch_ui.upgrade() {
+                    window.set_status_text(SharedString::from(error));
+                }
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let request_generation = request_generation.clone();
+        ui.on_show_favorites(move || {
+            request_generation.fetch_add(1, Ordering::SeqCst);
+            let items = favorites.lock().unwrap().clone();
+            *suggest_cache.lock().unwrap() = items.clone();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_query_text(SharedString::from(""));
+                ui.set_search_mode(SharedString::from("person"));
+                ui.set_results_title(SharedString::from("My Favorite People"));
+                publish_search_results(
+                    &ui,
+                    &items,
+                    "person",
+                    false,
+                    &watchlist.lock().unwrap(),
+                    &items,
+                );
+                ui.set_status_text(SharedString::from(format!(
+                    "{} person(s) in My Favorite People",
+                    items.len()
+                )));
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let current = current_topic.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let favorites_file = favorites_file.clone();
+        ui.on_toggle_favorites_candidate(move |index| {
+            let Some(item) = suggest_cache.lock().unwrap().get(index as usize).cloned() else {
+                return;
+            };
+            if item.media_type != "person" {
+                return;
+            }
+            let ui = ui_weak.clone();
+            let suggest_cache = suggest_cache.clone();
+            let current = current.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let favorites_file = favorites_file.clone();
+            let dispatch_ui = ui.clone();
+            spawn_persistence_job_visible(
+                &dispatch_ui,
+                "Could not update Favorite People",
+                move || {
+                    let mut added = false;
+                    let result = mutate_collection_file(
+                        &favorites_file,
+                        load_favorites,
+                        save_favorites,
+                        |items| {
+                            added = toggle_favorite_item(items, &item);
+                            true
+                        },
+                    );
+                    let operation_error = result.as_ref().err().cloned();
+                    dispatch_persistence_completion(
+                        "Favorite People update",
+                        operation_error,
+                        move || {
+                            let outcome = match result {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    if let Some(ui) = ui.upgrade() {
+                                        ui.set_status_text(SharedString::from(error));
+                                    }
+                                    return;
+                                }
+                            };
+                            if !outcome.changed {
+                                return;
+                            }
+                            let updated = outcome.items;
+                            let warning = outcome.warning;
+                            let Some(window) = ui.upgrade() else { return };
+                            *favorites.lock().unwrap() = updated.clone();
+                            if let Some(warning) = warning.as_ref() {
+                                window.set_status_text(SharedString::from(warning.clone()));
+                            }
+                            if current
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|current_item| {
+                                    same_collection_item(current_item, &item)
+                                })
+                            {
+                                window.set_current_in_favorites(added);
+                            }
+                            let visible = if window.get_results_title().as_str()
+                                == "My Favorite People"
+                            {
+                                *suggest_cache.lock().unwrap() = updated.clone();
+                                updated.clone()
+                            } else {
+                                if !suggest_cache
+                                    .lock()
+                                    .unwrap()
+                                    .get(index as usize)
+                                    .is_some_and(|visible| same_collection_item(visible, &item))
+                                {
+                                    return;
+                                }
+                                let candidates = window.get_candidates();
+                                if let Some(mut candidate) = candidates.row_data(index as usize) {
+                                    candidate.in_favorites = added;
+                                    candidates.set_row_data(index as usize, candidate);
+                                }
+                                if warning.is_none() {
+                                    window.set_status_text(SharedString::from(if added {
+                                        format!("Added {} to Favorite People", item.title)
+                                    } else {
+                                        format!("Removed {} from Favorite People", item.title)
+                                    }));
+                                }
+                                return;
+                            };
+                            publish_search_results(
+                                &window,
+                                &visible,
+                                "person",
+                                false,
+                                &watchlist.lock().unwrap(),
+                                &updated,
+                            );
+                            if warning.is_none() {
+                                window.set_status_text(SharedString::from(if added {
+                                    format!("Added {} to Favorite People", item.title)
+                                } else {
+                                    format!("Removed {} from Favorite People", item.title)
+                                }));
+                            }
+                        },
+                    )
+                },
+            );
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let suggest_cache = suggest_cache.clone();
+        let current = current_topic.clone();
+        let watchlist = watchlist.clone();
+        let favorites = favorites.clone();
+        let favorites_file = favorites_file.clone();
+        ui.on_toggle_current_favorites(move || {
+            let Some(item) = current.lock().unwrap().clone() else {
+                return;
+            };
+            if item.media_type != "person" {
+                return;
+            }
+            let ui = ui_weak.clone();
+            let suggest_cache = suggest_cache.clone();
+            let current = current.clone();
+            let watchlist = watchlist.clone();
+            let favorites = favorites.clone();
+            let favorites_file = favorites_file.clone();
+            let dispatch_ui = ui.clone();
+            spawn_persistence_job_visible(
+                &dispatch_ui,
+                "Could not update Favorite People",
+                move || {
+                    let mut added = false;
+                    let result = mutate_collection_file(
+                        &favorites_file,
+                        load_favorites,
+                        save_favorites,
+                        |items| {
+                            added = toggle_favorite_item(items, &item);
+                            true
+                        },
+                    );
+                    let operation_error = result.as_ref().err().cloned();
+                    dispatch_persistence_completion(
+                        "Favorite People update",
+                        operation_error,
+                        move || {
+                            let outcome = match result {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    if let Some(ui) = ui.upgrade() {
+                                        ui.set_status_text(SharedString::from(error));
+                                    }
+                                    return;
+                                }
+                            };
+                            if !outcome.changed {
+                                return;
+                            }
+                            let updated = outcome.items;
+                            let warning = outcome.warning;
+                            let Some(window) = ui.upgrade() else { return };
+                            *favorites.lock().unwrap() = updated.clone();
+                            if let Some(warning) = warning.as_ref() {
+                                window.set_status_text(SharedString::from(warning.clone()));
+                            }
+                            let current = current.lock().unwrap();
+                            if completion_matches_current_topic(current.as_ref(), &item) {
+                                window.set_current_in_favorites(added);
+                            }
+                            let visible =
+                                if window.get_results_title().as_str() == "My Favorite People" {
+                                    *suggest_cache.lock().unwrap() = updated.clone();
+                                    updated.clone()
+                                } else {
+                                    suggest_cache.lock().unwrap().clone()
+                                };
+                            publish_search_results(
+                                &window,
+                                &visible,
+                                "person",
+                                false,
+                                &watchlist.lock().unwrap(),
+                                &updated,
+                            );
+                            if warning.is_none() {
+                                window.set_status_text(SharedString::from(if added {
+                                    format!("Added {} to Favorite People", item.title)
+                                } else {
+                                    format!("Removed {} from Favorite People", item.title)
+                                }));
+                            }
+                        },
+                    )
+                },
             );
         });
     }
@@ -2457,9 +4914,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_weak = ui.as_weak();
         ui.on_reset_font(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            ui.set_font_scale(1.5);
-            ui.set_font_scale_label(SharedString::from("150%"));
-            ui.set_status_text(SharedString::from("Font size reset to 150%"));
+            ui.set_font_scale(1.25);
+            ui.set_font_scale_label(SharedString::from("125%"));
+            ui.set_status_text(SharedString::from("Font size reset to 125%"));
         });
     }
 
@@ -2468,12 +4925,282 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     ui.run()?;
-    Ok(())
+    let persistence_shutdown = flush_persistence_jobs();
+    let settings = UserSettings {
+        font_scale: ui.get_font_scale() as f64,
+        left_panel_width: ui.get_left_panel_width() as f64,
+    };
+    let settings_result = if save_settings_on_exit {
+        save_settings(&settings_file, &settings)
+    } else {
+        Ok(())
+    };
+    match (persistence_shutdown, settings_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(persistence), Err(settings)) => {
+            Err(std::io::Error::other(format!("{persistence}; {settings}")).into())
+        }
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(std::io::Error::other(error).into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_round_trip_preserves_layout_preferences() {
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-settings-test-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let expected = UserSettings {
+            font_scale: 1.25,
+            left_panel_width: 420.0,
+        };
+        save_settings(&path, &expected).unwrap();
+        assert_eq!(load_settings(&path).unwrap().unwrap(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_file_reads_reject_oversized_files() {
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-bounded-file-test-{}-{}.bin",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, vec![0; 17]).unwrap();
+        assert!(read_file_bounded(&path, 16).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_clamps_corrupt_layout_preferences() {
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-settings-clamp-test-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, br#"{"font_scale":9.0,"left_panel_width":500000.0}"#).unwrap();
+        let loaded = load_settings(&path).unwrap().unwrap();
+        assert_eq!(loaded.font_scale, 1.8);
+        assert_eq!(loaded.left_panel_width, 20_000.0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn corrupt_settings_are_reported_without_changing_the_file() {
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-corrupt-settings-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let original = br#"{"font_scale":"broken""#;
+        std::fs::write(&path, original).unwrap();
+        assert!(load_settings(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistence_directories_files_and_locks_are_private_and_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!(
+            "movie-grader-private-persistence-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let path = dir.join("watchlist.json");
+        save_watchlist(&path, &[]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let existing_lock = dir.join("existing.lock");
+        std::fs::write(&existing_lock, b"keep").unwrap();
+        drop(open_lock_file(&existing_lock).unwrap());
+        assert_eq!(std::fs::read(&existing_lock).unwrap(), b"keep");
+
+        let lock = dir.join("linked.lock");
+        let target = dir.join("target");
+        std::fs::write(&target, b"safe").unwrap();
+        symlink(&target, &lock).unwrap();
+        assert!(open_lock_file(&lock).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"safe");
+        let redirected = dir.join("redirected");
+        std::fs::create_dir(&redirected).unwrap();
+        std::fs::set_permissions(&redirected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let linked_parent = dir.join("linked-parent");
+        symlink(&redirected, &linked_parent).unwrap();
+        assert!(save_watchlist(&linked_parent.join("watchlist.json"), &[]).is_err());
+        assert!(!redirected.join("watchlist.json").exists());
+        assert_eq!(
+            std::fs::metadata(&redirected).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_image_cache_evicts_oldest_files_to_a_size_bound() {
+        let dir = std::env::temp_dir().join(format!(
+            "movie-grader-cache-eviction-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.jpg");
+        let second = dir.join("second.jpg");
+        std::fs::write(&first, vec![1; 6]).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&second, vec![2; 6]).unwrap();
+        let report = prune_image_cache(&dir, 6, 10, Duration::from_secs(3600)).unwrap();
+        assert_eq!(report.removed_bytes, 6);
+        assert!(report.failures.is_empty());
+        assert!(!first.exists());
+        assert!(second.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn image_cache_pruning_continues_after_a_removal_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "movie-grader-prune-failure-{}-{}",
+            std::process::id(),
+            CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.jpg");
+        let second = dir.join("b.jpg");
+        std::fs::write(&first, vec![1; 6]).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(&second, vec![2; 6]).unwrap();
+        let report = prune_image_cache_with(&dir, 0, 0, Duration::from_secs(3600), |path| {
+            if path == first {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::remove_file(path)
+            }
+        })
+        .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        assert!(first.exists());
+        assert!(!second.exists());
+        assert_eq!(report.removed_bytes, 6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_cache_enforces_limit_after_each_added_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "movie-grader-prune-one-at-a-time-{}-{}",
+            std::process::id(),
+            CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("{index}.jpg")), vec![index; 4]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            report_cache_prune(prune_image_cache(&dir, 4, 1, Duration::from_secs(3600)));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn watchlist_round_trips_and_deduplicates_titles() {
+        let item = SuggestItem {
+            id: "tt1375666".into(),
+            title: "Inception".into(),
+            year: "2010".into(),
+            actors: "Leonardo DiCaprio".into(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let mut first = vec![];
+        assert!(toggle_watchlist_item(&mut first, &item));
+        assert!(watchlist_contains(&first, &item));
+        assert!(!toggle_watchlist_item(&mut first, &item));
+        assert!(first.is_empty());
+
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-watchlist-test-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        save_watchlist(&path, &[item.clone(), item.clone()]).unwrap();
+        let loaded = load_watchlist(&path).unwrap();
+        assert_eq!(loaded, vec![item]);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn watchlist_adds_new_items_first_and_reorders() {
+        let first = SuggestItem {
+            id: "tt001".into(),
+            title: "First".into(),
+            year: "2020".into(),
+            actors: String::new(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let second = SuggestItem {
+            id: "tt002".into(),
+            title: "Second".into(),
+            year: "2021".into(),
+            actors: String::new(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let mut items = vec![first.clone()];
+        assert!(toggle_watchlist_item(&mut items, &second));
+        assert_eq!(items[0].id, second.id);
+        assert!(!items[0].ranked);
+        assert!(items[1].ranked);
+        assert!(move_watchlist_item(&mut items, 0, 1));
+        assert_eq!(items, vec![first.clone(), second.clone()]);
+        assert!(!move_watchlist_item(&mut items, 1, 1));
+    }
+
+    #[test]
+    fn favorites_round_trip_and_keep_only_people() {
+        let person = SuggestItem {
+            id: "525".into(),
+            title: "Christopher Nolan".into(),
+            year: String::new(),
+            actors: "Directing".into(),
+            media_type: "person".into(),
+            ranked: true,
+        };
+        let title = SuggestItem {
+            id: "tt1375666".into(),
+            title: "Inception".into(),
+            year: "2010".into(),
+            actors: "Leonardo DiCaprio".into(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let mut items = vec![];
+        assert!(toggle_favorite_item(&mut items, &person));
+        assert!(favorites_contains(&items, &person));
+        assert!(!favorites_contains(&items, &title));
+
+        let path = std::env::temp_dir().join(format!(
+            "movie-grader-favorites-test-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        save_favorites(&path, &[person.clone(), person.clone(), title]).unwrap();
+        let loaded = load_favorites(&path).unwrap();
+        assert_eq!(loaded, vec![person]);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn bounded_response_reads_reject_oversized_input() {
@@ -2682,7 +5409,7 @@ mod tests {
 
     #[test]
     fn ui_filmography_builds_scrollable_rows() {
-        let person = PersonFilmography {
+        let mut person = PersonFilmography {
             name: "Actor".to_string(),
             department: "Acting".to_string(),
             biography: "Biography".to_string(),
@@ -2713,31 +5440,183 @@ mod tests {
                 media_type: "movie".to_string(),
             }],
             images: Vec::new(),
+            ready_rows: Vec::new(),
         };
+        person.ready_rows = prepare_filmography(&person);
         let rows = ui_filmography(&person);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].title, "Movie (2024)");
         assert_eq!(rows[0].tmdb_id, "2");
-        assert_eq!(rows[0].media_type, "movie");
         assert_eq!(rows[1].title, "Directed Movie (2015)");
         assert_eq!(rows[2].title, "Older Movie (1998)");
         assert_eq!(rows[0].detail, "Lead · Acting · 7.5");
     }
 
     #[test]
-    fn worker_slots_bound_concurrent_background_jobs() {
-        let slots = Arc::new(WorkerSlots::new(1));
-        let permit = slots.acquire();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let slots_for_thread = slots.clone();
-        let worker = std::thread::spawn(move || {
-            let _permit = slots_for_thread.acquire();
-            started_tx.send(()).unwrap();
-        });
-        assert!(started_rx.try_recv().is_err());
-        drop(permit);
+    fn stale_worker_jobs_are_cancelled_before_starting() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(2));
+        let ran_in_job = ran.clone();
+        assert!(spawn_worker_job(Some((generation, 1)), move || {
+            ran_in_job.store(true, Ordering::SeqCst);
+        }));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_queue_full_is_reported_without_running_job() {
+        let (sender, _receiver) = mpsc::sync_channel::<QueuedJob>(0);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_in_job = ran.clone();
+        assert!(!enqueue_worker_job(&sender, None, move || {
+            ran_in_job.store(true, Ordering::SeqCst);
+        }));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn committed_collection_survives_unlock_error_without_duplicate_toggle() {
+        let item = SuggestItem {
+            id: "tt001".into(),
+            title: "Title".into(),
+            year: String::new(),
+            actors: String::new(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let outcome = finish_collection_mutation(
+            vec![item.clone()],
+            true,
+            None,
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap();
+        assert_eq!(outcome.items, vec![item]);
+        assert!(outcome.changed);
+        assert!(outcome.warning.unwrap().contains("Collection saved"));
+    }
+
+    #[test]
+    fn metadata_cache_remains_resumable_when_gallery_is_cancelled() {
+        let filmography = PersonFilmography {
+            name: "Person".to_string(),
+            department: String::new(),
+            biography: String::new(),
+            cast: Vec::new(),
+            directed: Vec::new(),
+            images: vec!["https://example.invalid/image.jpg".to_string()],
+            ready_rows: Vec::new(),
+        };
+        let incomplete = CachedTopic::Person {
+            filmography: filmography.clone(),
+            gallery_images: Arc::from([]),
+            gallery_complete: false,
+            revision: 1,
+        };
+        assert!(!cached_topic_gallery_complete(&incomplete));
+        let mut cache = BoundedCache::new(2);
+        cache.insert("person:1", incomplete);
+        cache.insert(
+            "person:1",
+            CachedTopic::Person {
+                filmography,
+                gallery_images: Arc::from([]),
+                gallery_complete: true,
+                revision: 2,
+            },
+        );
+        assert!(cached_topic_gallery_complete(
+            &cache.get_cloned(&"person:1").unwrap()
+        ));
+    }
+    #[test]
+    fn stale_topic_completion_does_not_update_current_heart() {
+        let completed = SuggestItem {
+            id: "tt-old".into(),
+            title: "Old".into(),
+            year: String::new(),
+            actors: String::new(),
+            media_type: "movie".into(),
+            ranked: true,
+        };
+        let current = SuggestItem {
+            id: "tt-new".into(),
+            title: "New".into(),
+            ..completed.clone()
+        };
+        assert!(!completion_matches_current_topic(
+            Some(&current),
+            &completed
+        ));
+        assert!(completion_matches_current_topic(
+            Some(&completed),
+            &completed
+        ));
+    }
+
+    #[test]
+    fn partial_gallery_result_is_resumable() {
+        let result = GalleryDownloadResult {
+            images: Arc::from([]),
+            complete: false,
+            requested: 2,
+            succeeded: 1,
+        };
+        assert!(!result.complete);
+        assert!(result.resumable());
+    }
+
+    #[test]
+    fn older_gallery_request_cannot_downgrade_complete_entry() {
+        let complete = CachedTopic::Person {
+            filmography: PersonFilmography {
+                name: "Person".into(),
+                department: String::new(),
+                biography: String::new(),
+                cast: Vec::new(),
+                directed: Vec::new(),
+                images: Vec::new(),
+                ready_rows: Vec::new(),
+            },
+            gallery_images: Arc::from([DecodedGalleryImage {
+                encoded: Arc::from([1, 2, 3]),
+            }]),
+            gallery_complete: true,
+            revision: 8,
+        };
+        let older_partial = CachedTopic::Person {
+            filmography: match &complete {
+                CachedTopic::Person { filmography, .. } => filmography.clone(),
+                CachedTopic::Title { .. } => unreachable!(),
+            },
+            gallery_images: Arc::from([]),
+            gallery_complete: false,
+            revision: 7,
+        };
+        let merged = merge_cached_topic(complete, older_partial);
+        assert!(cached_topic_gallery_complete(&merged));
+        assert_eq!(cached_topic_revision(&merged), 8);
+    }
+
+    #[test]
+    fn persistence_queue_is_bounded_and_reports_job_errors() {
+        let queue = PersistenceQueue::new(1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        queue
+            .enqueue(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
         started_rx.recv().unwrap();
-        worker.join().unwrap();
+        queue.enqueue(|| Err("forced save failure".into())).unwrap();
+        assert!(queue.enqueue(|| Ok(())).unwrap_err().contains("full"));
+        release_tx.send(()).unwrap();
+        let error = queue.flush(Duration::from_secs(2)).unwrap_err();
+        assert!(error.contains("forced save failure"));
     }
 
     #[test]
@@ -2756,6 +5635,8 @@ mod tests {
         let path = dir.join("image.jpg");
         write_cache_atomically(&path, b"complete-image").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"complete-image");
+        write_cache_atomically(&path, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2770,6 +5651,14 @@ mod tests {
         assert_eq!(cache.get_cloned(&"one"), Some(1));
         assert_eq!(cache.get_cloned(&"two"), None);
         assert_eq!(cache.get_cloned(&"three"), Some(3));
+    }
+
+    #[test]
+    fn imdb_search_query_uses_full_title_text_search() {
+        let query = imdb_search_query();
+        assert!(query.contains("titleTextConstraint:{searchTerm:$query}"));
+        assert!(query.contains("first:$first"));
+        assert!(query.contains("sortBy:POPULARITY"));
     }
 
     #[test]
@@ -2792,6 +5681,7 @@ mod tests {
                 year: String::new(),
                 actors: String::new(),
                 media_type: "movie".to_string(),
+                ranked: true,
             },
             SuggestItem {
                 id: "tt2".to_string(),
@@ -2799,6 +5689,7 @@ mod tests {
                 year: String::new(),
                 actors: String::new(),
                 media_type: "tvSeries".to_string(),
+                ranked: true,
             },
             SuggestItem {
                 id: "tt3".to_string(),
@@ -2806,6 +5697,7 @@ mod tests {
                 year: String::new(),
                 actors: String::new(),
                 media_type: "tvMiniSeries".to_string(),
+                ranked: true,
             },
         ];
         // Movie mode keeps only movies.
@@ -2846,6 +5738,7 @@ mod tests {
                 media_type: "movie".to_string(),
             }],
             images: Vec::new(),
+            ready_rows: Vec::new(),
         };
         let out = format_filmography(&f);
         assert!(out.contains("Christopher Nolan — Directing"));
