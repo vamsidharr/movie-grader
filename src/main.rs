@@ -4950,18 +4950,19 @@ mod tests {
 
     #[test]
     fn settings_round_trip_preserves_layout_preferences() {
-        let path = std::env::temp_dir().join(format!(
-            "movie-grader-settings-test-{}-{}.json",
+        let dir = std::env::temp_dir().join(format!(
+            "movie-grader-settings-test-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
+        let path = dir.join("settings.json");
         let expected = UserSettings {
             font_scale: 1.25,
             left_panel_width: 420.0,
         };
         save_settings(&path, &expected).unwrap();
         assert_eq!(load_settings(&path).unwrap().unwrap(), expected);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5131,14 +5132,14 @@ mod tests {
         assert!(first.is_empty());
 
         let path = std::env::temp_dir().join(format!(
-            "movie-grader-watchlist-test-{}-{}.json",
+            "movie-grader-watchlist-test-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
-        save_watchlist(&path, &[item.clone(), item.clone()]).unwrap();
-        let loaded = load_watchlist(&path).unwrap();
+        save_watchlist(&path.join("watchlist.json"), &[item.clone(), item.clone()]).unwrap();
+        let loaded = load_watchlist(&path.join("watchlist.json")).unwrap();
         assert_eq!(loaded, vec![item]);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn watchlist_adds_new_items_first_and_reorders() {
@@ -5192,14 +5193,18 @@ mod tests {
         assert!(!favorites_contains(&items, &title));
 
         let path = std::env::temp_dir().join(format!(
-            "movie-grader-favorites-test-{}-{}.json",
+            "movie-grader-favorites-test-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
-        save_favorites(&path, &[person.clone(), person.clone(), title]).unwrap();
-        let loaded = load_favorites(&path).unwrap();
+        save_favorites(
+            &path.join("favorites.json"),
+            &[person.clone(), person.clone(), title],
+        )
+        .unwrap();
+        let loaded = load_favorites(&path.join("favorites.json")).unwrap();
         assert_eq!(loaded, vec![person]);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
