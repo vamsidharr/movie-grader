@@ -486,7 +486,11 @@ fn get_validated(
         };
         let mut request = agent().get(&current);
         for (name, value) in headers {
-            if cross_origin && sensitive.iter().any(|entry| entry.eq_ignore_ascii_case(name)) {
+            if cross_origin
+                && sensitive
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(name))
+            {
                 continue;
             }
             request = request.set(name, value);
@@ -1935,7 +1939,7 @@ fn tmdb_api_key() -> Result<String, String> {
         match &*cache {
             CredentialSlot::Present(key) => return Ok(key.clone()),
             CredentialSlot::Absent(marked) if marked.elapsed() < CREDENTIAL_ABSENT_TTL => {
-                return Err("TMDB credential not configured — use Help > TMDB settings".to_string())
+                return Err("TMDB credential not configured — use Help > TMDB settings".to_string());
             }
             // A stale negative marker or a cold cache falls through to an
             // authoritative keyring read (worker threads only).
@@ -1953,16 +1957,16 @@ fn tmdb_api_key() -> Result<String, String> {
     for _attempt in 0..3 {
         let revision = CREDENTIAL_REV.load(Ordering::SeqCst);
         let read = tmdb_keyring_entry()?.get_password();
-        let _credential_order =
-            CREDENTIAL_OP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _credential_order = CREDENTIAL_OP_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if CREDENTIAL_REV.load(Ordering::SeqCst) != revision {
             // A mutation landed during the read; its cache state wins.
             continue;
         }
         return match read {
             Ok(key) => {
-                *tmdb_credential_cache().lock().unwrap() =
-                    CredentialSlot::Present(key.clone());
+                *tmdb_credential_cache().lock().unwrap() = CredentialSlot::Present(key.clone());
                 Ok(key)
             }
             Err(keyring::Error::NoEntry) => {
@@ -3527,8 +3531,14 @@ fn clear_topic_ui(
 // only the visible topic holds pixel buffers.
 #[derive(Clone)]
 enum CachedTopic {
-    Title { scores: AllScores, revision: u64 },
-    Person { filmography: PersonFilmography, revision: u64 },
+    Title {
+        scores: AllScores,
+        revision: u64,
+    },
+    Person {
+        filmography: PersonFilmography,
+        revision: u64,
+    },
 }
 
 fn topic_cache_key(item: &SuggestItem) -> String {
@@ -3640,8 +3650,7 @@ fn insert_cached_topic(
     // its fetch was running — or a credential invalidation that bumped the
     // generation after the cache was cleared — must not write stale data
     // back into the cache.
-    if cancellation
-        .is_some_and(|(generation, expected)| !request_is_current(generation, expected))
+    if cancellation.is_some_and(|(generation, expected)| !request_is_current(generation, expected))
     {
         return;
     }
@@ -5207,8 +5216,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let queued = spawn_worker_job(None, move || {
                 // Serialize credential mutations and drop stale ones: only
                 // the most recent user action may reach the keyring.
-                let _credential_order =
-                    CREDENTIAL_OP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+                let _credential_order = CREDENTIAL_OP_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 if CREDENTIAL_OP_SEQ.load(Ordering::SeqCst) != op_seq {
                     return;
                 }
@@ -5262,9 +5272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             });
-            if !queued
-                && let Some(ui) = ui_weak.upgrade()
-            {
+            if !queued && let Some(ui) = ui_weak.upgrade() {
                 ui.set_tmdb_settings_status(SharedString::from(
                     "Could not save the credential: the background work queue is full. Try again.",
                 ));
@@ -6182,7 +6190,10 @@ mod tests {
         // Suggest (query-relevant) matches come first; GraphQL-only additions
         // are appended; duplicates by id keep the first (relevant) copy.
         let relevant = vec![item("tt1", "Dependent"), item("tt2", "Dependent's Day")];
-        let popular = vec![item("tt2", "Dependent's Day"), item("tt3", "Other Popular One")];
+        let popular = vec![
+            item("tt2", "Dependent's Day"),
+            item("tt3", "Other Popular One"),
+        ];
         let merged = merge_search_items(relevant, popular);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].id, "tt1");
