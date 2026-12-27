@@ -33,7 +33,92 @@ static HTML_YEAR_RE: OnceLock<regex::Regex> = OnceLock::new();
 static JSONLD_RE: OnceLock<regex::Regex> = OnceLock::new();
 static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static IMAGE_DECODE_LOCK: Mutex<()> = Mutex::new(());
-static TMDB_CREDENTIAL_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static TMDB_CREDENTIAL_CACHE: OnceLock<Mutex<CredentialSlot>> = OnceLock::new();
+static IN_FLIGHT_SEARCHES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static IN_FLIGHT_IMAGES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_searches() -> &'static Mutex<HashMap<String, u64>> {
+    IN_FLIGHT_SEARCHES.get_or_init(Default::default)
+}
+
+fn in_flight_images() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_IMAGES.get_or_init(Default::default)
+}
+
+/// Single-flight guard: removes its key when dropped, no matter whether the
+/// owning job completed, was dequeued stale, or was discarded because the
+/// work queue was full.
+struct InFlightGuard {
+    set: &'static Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl InFlightGuard {
+    /// Returns `None` when `key` is already in flight (duplicate suppressed).
+    fn acquire(set: &'static Mutex<HashSet<String>>, key: &str) -> Option<Self> {
+        let mut in_flight = set.lock().unwrap();
+        if in_flight.contains(key) {
+            return None;
+        }
+        in_flight.insert(key.to_string());
+        Some(Self {
+            set,
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.key);
+    }
+}
+
+/// Generation-aware single-flight guard for searches. The in-flight map
+/// stores, per key, the submission token (the generation that submission
+/// will use). A duplicate submit is suppressed only while the holder is
+/// still the latest submission, so an A -> B -> A sequence lets the newest
+/// A through instead of silently dropping it behind A's stale job.
+struct SearchInFlightGuard {
+    key: String,
+    token: u64,
+}
+
+impl SearchInFlightGuard {
+    /// Returns `None` when `key` is in flight for the current generation
+    /// (duplicate submit suppressed). Otherwise claims the key and returns
+    /// the guard together with the generation allocated for the submission:
+    /// the `fetch_add` happens here so the stored token always equals the
+    /// generation the job runs under, even if a credential worker bumps the
+    /// counter concurrently.
+    fn acquire(key: &str, request_generation: &AtomicU64) -> Option<(Self, u64)> {
+        let mut in_flight = in_flight_searches().lock().unwrap();
+        let current = request_generation.load(Ordering::SeqCst);
+        if in_flight.get(key) == Some(&current) {
+            return None;
+        }
+        let token = request_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        in_flight.insert(key.to_string(), token);
+        Some((
+            Self {
+                key: key.to_string(),
+                token,
+            },
+            token,
+        ))
+    }
+}
+
+impl Drop for SearchInFlightGuard {
+    fn drop(&mut self) {
+        let mut in_flight = in_flight_searches().lock().unwrap();
+        // Only remove the key while it still belongs to this guard: a newer
+        // submission may have claimed it in the meantime.
+        if in_flight.get(&self.key) == Some(&self.token) {
+            in_flight.remove(&self.key);
+        }
+    }
+}
 
 struct QueuedJob {
     generation: Option<(Arc<AtomicU64>, u64)>,
@@ -56,6 +141,13 @@ where
         .is_ok()
 }
 
+// Cancellation model: generation counters are checked when a queued job is
+// dequeued (superseded jobs are dropped without running) and at phase
+// boundaries inside long-running jobs. A job already blocked inside a
+// synchronous HTTP call cannot be interrupted mid-request; it observes the
+// superseded generation at its next check. The bounded pool plus
+// dequeue-time discard keeps stale work from piling up ahead of fresh
+// requests.
 fn spawn_worker_job<F>(generation: Option<(Arc<AtomicU64>, u64)>, run: F) -> bool
 where
     F: FnOnce() + Send + 'static,
@@ -279,6 +371,13 @@ fn agent() -> ureq::Agent {
         .get_or_init(|| {
             ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(25))
+                // Redirects are followed manually by get_validated /
+                // post_json_validated, which only allow targets that stay on
+                // HTTPS inside the app's known source domains. This closes
+                // the SSRF/downgrade boundary where a compromised endpoint
+                // could bounce the client to localhost, private addresses,
+                // or cleartext HTTP.
+                .redirects(0)
                 .user_agent(UA)
                 .build()
         })
@@ -302,16 +401,157 @@ fn read_text_response(response: ureq::Response) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("HTTP response was not UTF-8: {e}"))
 }
 
+// Redirect policy: the shared agent disables automatic redirect following
+// (redirects(0)); 3xx responses are followed here only when the target stays
+// on HTTPS and inside one of the app's known source domains.
+const MAX_MANUAL_REDIRECTS: usize = 5;
+const REDIRECT_ALLOWED_DOMAINS: &[&str] = &[
+    "imdb.com",
+    "rottentomatoes.com",
+    "metacritic.com",
+    "letterboxd.com",
+    "themoviedb.org",
+    "tmdb.org",
+];
+
+const IMDB_GRAPHQL_URL: &str = "https://caching.graphql.imdb.com/";
+const IMDB_GRAPHQL_HEADERS: [(&str, &str); 7] = [
+    ("content-type", "application/json"),
+    ("accept", "application/graphql+json, application/json"),
+    ("origin", "https://www.imdb.com"),
+    ("referer", "https://www.imdb.com/"),
+    ("x-imdb-client-name", "imdb-web-next"),
+    ("x-imdb-user-language", "en-US"),
+    ("x-imdb-user-country", "US"),
+];
+
+fn url_host_authority(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|value| !value.is_empty())?;
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    Some(authority.to_string())
+}
+
+fn redirect_target_allowed(target: &str) -> bool {
+    let Some(authority) = url_host_authority(target) else {
+        return false;
+    };
+    let host = authority.to_ascii_lowercase();
+    REDIRECT_ALLOWED_DOMAINS
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+fn join_validated_redirect(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    let candidate = if location.starts_with("https://") {
+        location.to_string()
+    } else if let Some(rest) = location.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if location.starts_with('/') {
+        format!("https://{}{location}", url_host_authority(current)?)
+    } else {
+        // Bare relative redirects are not expected from these APIs; fail closed.
+        return None;
+    };
+    redirect_target_allowed(&candidate).then_some(candidate)
+}
+
+fn refused_redirect(current: &str) -> String {
+    format!("refused redirect to a disallowed target from {current}")
+}
+
+fn get_validated(
+    url: &str,
+    headers: &[(&str, &str)],
+    sensitive: &[&str],
+) -> Result<ureq::Response, String> {
+    let original_host = url_host_authority(url).map(|host| host.to_ascii_lowercase());
+    let mut current = url.to_string();
+    for _ in 0..=MAX_MANUAL_REDIRECTS {
+        // Sensitive headers are never replayed to a different host than the
+        // one the request started at: a redirect from the TMDB API to any
+        // other allowlisted origin must not carry the bearer credential.
+        let cross_origin = match (
+            original_host.as_deref(),
+            url_host_authority(&current).as_deref(),
+        ) {
+            (Some(original), Some(host)) => !host.eq_ignore_ascii_case(original),
+            _ => true,
+        };
+        let mut request = agent().get(&current);
+        for (name, value) in headers {
+            if cross_origin && sensitive.iter().any(|entry| entry.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            request = request.set(name, value);
+        }
+        let response = request.call().map_err(|e| e.to_string())?;
+        if !(300..400).contains(&response.status()) {
+            return Ok(response);
+        }
+        let Some(location) = response.header("location") else {
+            return Ok(response);
+        };
+        current = join_validated_redirect(&current, location)
+            .ok_or_else(|| refused_redirect(&current))?;
+    }
+    Err(format!(
+        "refused redirect chain longer than {MAX_MANUAL_REDIRECTS} hops"
+    ))
+}
+
+fn post_json_validated(
+    url: &str,
+    payload: &serde_json::Value,
+    headers: &[(&str, &str)],
+) -> Result<ureq::Response, String> {
+    let mut current = url.to_string();
+    for _ in 0..=MAX_MANUAL_REDIRECTS {
+        let mut request = agent().post(&current);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let response = request.send_json(payload).map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !(300..400).contains(&status) {
+            return Ok(response);
+        }
+        // A request with a body can only be replayed verbatim on 307/308;
+        // 301/302/303 would silently turn the POST into a GET.
+        if !matches!(status, 307 | 308) {
+            return Err(format!(
+                "refused {status} redirect for a body request from {current}"
+            ));
+        }
+        let Some(location) = response.header("location") else {
+            return Ok(response);
+        };
+        current = join_validated_redirect(&current, location)
+            .ok_or_else(|| refused_redirect(&current))?;
+    }
+    Err(format!(
+        "refused redirect chain longer than {MAX_MANUAL_REDIRECTS} hops"
+    ))
+}
+
 fn get(url: &str) -> Result<String, String> {
-    let resp = agent()
-        .get(url)
-        .set("Accept-Language", "en-US,en;q=0.9")
-        .set(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .call()
-        .map_err(|e| e.to_string())?;
+    let resp = get_validated(
+        url,
+        &[
+            ("Accept-Language", "en-US,en;q=0.9"),
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        ],
+        &[],
+    )?;
     read_text_response(resp)
 }
 
@@ -1062,13 +1302,23 @@ fn read_file_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
             libc::openat(
                 directory.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                // O_NONBLOCK so a FIFO substituted at this leaf cannot block
+                // open() before the regular-file check below rejects it; on
+                // regular files the flag is inert.
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        unsafe { std::fs::File::from_raw_fd(fd) }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // Restore standard blocking semantics now that the target is known
+        // to be a regular file.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
+        file
     };
     #[cfg(not(unix))]
     let file = {
@@ -1465,17 +1715,7 @@ fn imdb_search(query: &str, media_type: &str) -> Result<Vec<SuggestItem>, String
             "minVotes": 1_000
         }
     });
-    let resp = agent()
-        .post("https://caching.graphql.imdb.com/")
-        .set("content-type", "application/json")
-        .set("accept", "application/graphql+json, application/json")
-        .set("origin", "https://www.imdb.com")
-        .set("referer", "https://www.imdb.com/")
-        .set("x-imdb-client-name", "imdb-web-next")
-        .set("x-imdb-user-language", "en-US")
-        .set("x-imdb-user-country", "US")
-        .send_json(&payload)
-        .map_err(|e| e.to_string())?;
+    let resp = post_json_validated(IMDB_GRAPHQL_URL, &payload, &IMDB_GRAPHQL_HEADERS)?;
     let body = read_text_response(resp)?;
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("IMDb search parse: {e}"))?;
@@ -1514,6 +1754,49 @@ fn imdb_search(query: &str, media_type: &str) -> Result<Vec<SuggestItem>, String
     Ok(items)
 }
 
+// Merge the two IMDb search sources so neither one's blind spot hides titles:
+// - advancedTitleSearch (GraphQL) is popularity-sorted but its min-1000-vote
+//   constraint drops obscure titles (e.g. a new film with few votes) and its
+//   fuzzy matching can surface unrelated popular titles instead.
+// - the suggest endpoint is IMDb's own typeahead: relevance-ranked against the
+//   typed query and includes low-vote titles.
+// Suggest matches come first (they mirror what the user typed); GraphQL-only
+// matches are appended. Deduplicated by IMDb id.
+fn merge_search_items(relevant: Vec<SuggestItem>, popular: Vec<SuggestItem>) -> Vec<SuggestItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(relevant.len() + popular.len());
+    for item in relevant.into_iter().chain(popular) {
+        if seen.insert(item.id.clone()) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+// Combined search used by the GUI and the debug helpers. A failure in one
+// source is tolerated as long as the other returns results. Both sources are
+// fetched concurrently: run sequentially they would double the worst-case
+// search latency (each carries a 25s timeout) and make suggest matches wait
+// behind the slow GraphQL call.
+fn imdb_search_merged(query: &str, media_type: &str) -> Result<Vec<SuggestItem>, String> {
+    std::thread::scope(|scope| {
+        let suggest_handle = scope.spawn(|| imdb_suggest(query));
+        let popular = imdb_search(query, media_type);
+        let relevant = suggest_handle
+            .join()
+            .map_err(|_| "IMDb suggest worker panicked".to_string())?;
+        let relevant = relevant.map(|items| filter_by_mode(&items, media_type));
+        match (popular, relevant) {
+            (Ok(popular), Ok(relevant)) => Ok(merge_search_items(relevant, popular)),
+            (Ok(items), Err(_)) => Ok(items),
+            (Err(_), Ok(items)) => Ok(items),
+            (Err(popular_err), Err(suggest_err)) => {
+                Err(format!("{popular_err} (suggest fallback: {suggest_err})"))
+            }
+        }
+    })
+}
+
 fn urlencoding(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -1546,12 +1829,97 @@ fn tmdb_keyring_entry() -> Result<keyring::Entry, String> {
         .map_err(|e| format!("Could not access the system keyring: {e}"))
 }
 
-fn tmdb_credential_cache() -> &'static Mutex<Option<String>> {
-    TMDB_CREDENTIAL_CACHE.get_or_init(|| Mutex::new(None))
+// Keyring cache state. `Absent` caches a confirmed-empty keyring read with
+// a bounded TTL so the UI thread can answer credential questions without
+// keyring IPC (which can block on a slow or unreachable secret service),
+// while a credential added externally is still picked up without restart.
+const CREDENTIAL_ABSENT_TTL: Duration = Duration::from_secs(60);
+
+// Credential mutations (save/clear) are serialized through one lock and
+// ordered by a click-time sequence number, so a slow earlier job can never
+// resurrect a credential the user already cleared.
+static CREDENTIAL_OP_LOCK: Mutex<()> = Mutex::new(());
+static CREDENTIAL_OP_SEQ: AtomicU64 = AtomicU64::new(0);
+// Stored by a credential worker (under the OP lock) when it passes the
+// mutation gate: the highest sequence that actually executed. Publish gates
+// compare against this instead of CREDENTIAL_OP_SEQ so a click rejected at
+// queue admission (a "phantom" sequence) cannot suppress the publish of an
+// older operation whose mutation already completed.
+static CREDENTIAL_OP_LATEST: AtomicU64 = AtomicU64::new(0);
+// Bumped when a credential mutation completes (inside the OP lock). The
+// lock-free keyring read in tmdb_api_key validates this before writing the
+// cache, so a read that overlaps a mutation discards its result instead of
+// resurrecting stale credential state.
+static CREDENTIAL_REV: AtomicU64 = AtomicU64::new(0);
+
+// Revocation barrier: tmdb_get registers a reader for its whole lifetime
+// (key retrieval through request transmission). Clear waits for the
+// barrier to drain before reporting success, so a request that snapshotted
+// an earlier key can never transmit it after the clear completed.
+static CREDENTIAL_READER_COUNT: AtomicU64 = AtomicU64::new(0);
+static CREDENTIAL_READER_LOCK: Mutex<()> = Mutex::new(());
+static CREDENTIAL_READER_COND: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Registers an in-flight request that may transmit a credential.
+/// Deregisters on drop and wakes a waiting clear.
+struct CredentialReaderGuard;
+
+impl CredentialReaderGuard {
+    fn enter() -> Self {
+        CREDENTIAL_READER_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CredentialReaderGuard {
+    fn drop(&mut self) {
+        // The lock is held across the decrement and the notify so a waiter
+        // cannot miss the wakeup between its count check and its wait.
+        let _guard = CREDENTIAL_READER_LOCK.lock().unwrap();
+        if CREDENTIAL_READER_COUNT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            CREDENTIAL_READER_COND.notify_all();
+        }
+    }
+}
+
+/// Blocks until every credential reader finished (clear calls this before
+/// reporting success).
+fn wait_credential_readers_drained() {
+    let mut guard = CREDENTIAL_READER_LOCK.lock().unwrap();
+    while CREDENTIAL_READER_COUNT.load(Ordering::SeqCst) > 0 {
+        guard = CREDENTIAL_READER_COND.wait(guard).unwrap();
+    }
+}
+
+enum CredentialSlot {
+    Unloaded,
+    Present(String),
+    Absent(std::time::Instant),
+}
+
+fn tmdb_credential_cache() -> &'static Mutex<CredentialSlot> {
+    TMDB_CREDENTIAL_CACHE.get_or_init(|| Mutex::new(CredentialSlot::Unloaded))
 }
 
 fn invalidate_tmdb_credential_cache() {
-    *tmdb_credential_cache().lock().unwrap() = None;
+    *tmdb_credential_cache().lock().unwrap() = CredentialSlot::Unloaded;
+}
+
+/// Non-blocking credential check for the UI thread. `None` means "not yet
+/// loaded from the keyring"; the authoritative read happens on a worker.
+fn tmdb_credential_quick() -> Option<bool> {
+    if let Ok(key) = std::env::var("TMDB_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return Some(true);
+    }
+    match &*tmdb_credential_cache().lock().unwrap() {
+        CredentialSlot::Present(_) => Some(true),
+        CredentialSlot::Absent(marked) if marked.elapsed() < CREDENTIAL_ABSENT_TTL => Some(false),
+        // A stale negative marker or a cold cache: let the caller proceed;
+        // the worker performs the authoritative keyring read.
+        CredentialSlot::Absent(_) | CredentialSlot::Unloaded => None,
+    }
 }
 
 fn tmdb_api_key() -> Result<String, String> {
@@ -1562,18 +1930,52 @@ fn tmdb_api_key() -> Result<String, String> {
         }
     }
 
-    if let Some(key) = tmdb_credential_cache().lock().unwrap().clone() {
-        return Ok(key);
+    {
+        let cache = tmdb_credential_cache().lock().unwrap();
+        match &*cache {
+            CredentialSlot::Present(key) => return Ok(key.clone()),
+            CredentialSlot::Absent(marked) if marked.elapsed() < CREDENTIAL_ABSENT_TTL => {
+                return Err("TMDB credential not configured — use Help > TMDB settings".to_string())
+            }
+            // A stale negative marker or a cold cache falls through to an
+            // authoritative keyring read (worker threads only).
+            CredentialSlot::Absent(_) | CredentialSlot::Unloaded => {}
+        }
     }
 
-    let key = tmdb_keyring_entry()?.get_password().map_err(|e| match e {
-        keyring::Error::NoEntry => {
-            "TMDB credential not configured — use Help > TMDB settings".to_string()
+    // Authoritative keyring read WITHOUT holding the credential lock: slow
+    // secret-service IPC must not starve the worker pool (every caller
+    // would block on the mutex). A revision snapshot taken before the read
+    // validates the cache write afterwards: if a credential mutation
+    // completed during the read, the mutation owns the cache state and this
+    // result is discarded; the read retries against the fresh state.
+    // Mutations are rare, so the bounded retry converges immediately.
+    for _attempt in 0..3 {
+        let revision = CREDENTIAL_REV.load(Ordering::SeqCst);
+        let read = tmdb_keyring_entry()?.get_password();
+        let _credential_order =
+            CREDENTIAL_OP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        if CREDENTIAL_REV.load(Ordering::SeqCst) != revision {
+            // A mutation landed during the read; its cache state wins.
+            continue;
         }
-        _ => format!("Could not read TMDB credential from the system keyring: {e}"),
-    })?;
-    *tmdb_credential_cache().lock().unwrap() = Some(key.clone());
-    Ok(key)
+        return match read {
+            Ok(key) => {
+                *tmdb_credential_cache().lock().unwrap() =
+                    CredentialSlot::Present(key.clone());
+                Ok(key)
+            }
+            Err(keyring::Error::NoEntry) => {
+                *tmdb_credential_cache().lock().unwrap() =
+                    CredentialSlot::Absent(std::time::Instant::now());
+                Err("TMDB credential not configured — use Help > TMDB settings".to_string())
+            }
+            Err(e) => Err(format!(
+                "Could not read TMDB credential from the system keyring: {e}"
+            )),
+        };
+    }
+    Err("The TMDB credential changed during a keyring read; retry the action".to_string())
 }
 
 fn save_tmdb_api_key(key: &str) -> Result<(), String> {
@@ -1585,6 +1987,9 @@ fn save_tmdb_api_key(key: &str) -> Result<(), String> {
         .set_password(key)
         .map_err(|e| format!("Could not save TMDB credential to the system keyring: {e}"))?;
     invalidate_tmdb_credential_cache();
+    // Credential revision bumped: lock-free keyring reads in flight discard
+    // their results and retry against the new state.
+    CREDENTIAL_REV.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1598,6 +2003,9 @@ fn clear_tmdb_api_key() -> Result<(), String> {
     };
     if result.is_ok() {
         invalidate_tmdb_credential_cache();
+        // Credential revision bumped: lock-free keyring reads in flight
+        // discard their results and retry against the cleared state.
+        CREDENTIAL_REV.fetch_add(1, Ordering::SeqCst);
     }
     result
 }
@@ -1606,6 +2014,11 @@ fn clear_tmdb_api_key() -> Result<(), String> {
 // a bearer token. Support both so a single TMDB_API_KEY variable works with
 // either credential supplied by the user.
 fn tmdb_get(url: &str) -> Result<String, String> {
+    // Revocation barrier: this request may transmit the credential
+    // snapshot below, so it registers as a credential reader for its whole
+    // lifetime; clear waits for the barrier to drain before reporting
+    // success (see wait_credential_readers_drained).
+    let _credential_reader = CredentialReaderGuard::enter();
     let key = tmdb_api_key()?;
     let (request_url, bearer) = if key.starts_with("eyJ") {
         (url.to_string(), true)
@@ -1617,12 +2030,21 @@ fn tmdb_get(url: &str) -> Result<String, String> {
         )
     };
 
-    let mut req = agent().get(&request_url).set("Accept", "application/json");
-    if bearer {
-        req = req.set("Authorization", &format!("Bearer {key}"));
+    let response = if bearer {
+        let authorization = format!("Bearer {key}");
+        get_validated(
+            &request_url,
+            &[
+                ("Accept", "application/json"),
+                ("Authorization", authorization.as_str()),
+            ],
+            &["Authorization"],
+        )
+    } else {
+        get_validated(&request_url, &[("Accept", "application/json")], &[])
     }
-    let response = req.call().map_err(|e| {
-        let message = redact_secret(&e.to_string(), &key);
+    .map_err(|e| {
+        let message = redact_secret(&e, &key);
         redact_secret(&message, &urlencoding(&key))
     })?;
     read_text_response(response).map_err(|e| {
@@ -1643,9 +2065,14 @@ const IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const IMAGE_CACHE_MAX_FILES: usize = 512;
 const IMAGE_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+// Slint 1.19 `Image` values are !Send, but `SharedPixelBuffer` is a cheap
+// reference-counted Send/Sync pixel container: worker threads decode and
+// resize once and hand the pixels to the UI thread, which only wraps them
+// (no JPEG decoding on the event loop). Pixel buffers are transient — only
+// the visible topic retains them; the topic cache never stores them.
 #[derive(Clone)]
 struct DecodedGalleryImage {
-    encoded: Arc<[u8]>,
+    pixels: slint::SharedPixelBuffer<slint::Rgb8Pixel>,
 }
 
 fn decode_gallery_image(bytes: &[u8]) -> Option<image::RgbImage> {
@@ -1792,7 +2219,6 @@ impl GalleryDownloadResult {
     }
 }
 
-// retains only compact encoded data because Slint 1.19 Image values are !Send.
 fn download_gallery(
     urls: &[String],
     cancellation: Option<(&AtomicU64, u64)>,
@@ -1838,7 +2264,13 @@ fn download_gallery(
             Err(_) => continue,
         };
         if bytes.is_none() {
-            let Ok(response) = agent().get(url).call() else {
+            // Single-flight: if another gallery job is already fetching this
+            // URL it will populate the cache; skip instead of downloading the
+            // same image twice. The topic resumes from disk when reopened.
+            let Some(_image_guard) = InFlightGuard::acquire(in_flight_images(), url) else {
+                continue;
+            };
+            let Ok(response) = get_validated(url, &[], &[]) else {
                 continue;
             };
             let content_type = response.header("content-type").unwrap_or_default();
@@ -1865,30 +2297,30 @@ fn download_gallery(
             bytes = Some(downloaded);
         }
         let Some(bytes) = bytes else { continue };
-        let decode_guard = IMAGE_DECODE_LOCK.lock().unwrap();
-        let encoded = decode_gallery_image(&bytes).and_then(|rgb| {
-            let mut resized = image::DynamicImage::ImageRgb8(rgb);
-            if resized.width() > 1600 || resized.height() > 1200 {
-                resized = resized.thumbnail(1600, 1200);
-            }
-            let mut output = std::io::Cursor::new(Vec::new());
-            resized
-                .write_to(&mut output, image::ImageFormat::Jpeg)
-                .ok()?;
-            Some(output.into_inner())
-        });
-        drop(decode_guard);
-        if let Some(encoded) = encoded {
-            images.push(DecodedGalleryImage {
-                encoded: encoded.into(),
-            });
-        }
-        report_cache_prune(prune_image_cache(
-            &cache_dir,
-            IMAGE_CACHE_MAX_BYTES,
-            IMAGE_CACHE_MAX_FILES,
-            IMAGE_CACHE_MAX_AGE,
-        ));
+        // The decode lock is admission control for concurrent decode memory:
+        // hold it across decode+resize only. Pixel conversion and hashing run
+        // outside the lock so workers overlap there. Bounds are enforced by
+        // the prune before the batch and the prune after it.
+        let resized = {
+            // Named binding (not `_`): the guard holds the lock until the
+            // end of this block.
+            let _decode_guard = IMAGE_DECODE_LOCK.lock().unwrap();
+            decode_gallery_image(&bytes).map(|rgb| {
+                let mut resized = image::DynamicImage::ImageRgb8(rgb);
+                if resized.width() > 1600 || resized.height() > 1200 {
+                    resized = resized.thumbnail(1600, 1200);
+                }
+                resized.into_rgb8()
+            })
+        };
+        let Some(resized) = resized else { continue };
+        // RgbImage stores flat RGB triples (Container = Vec<u8>).
+        let pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+            resized.as_raw(),
+            resized.width(),
+            resized.height(),
+        );
+        images.push(DecodedGalleryImage { pixels });
     }
     report_cache_prune(prune_image_cache(
         &cache_dir,
@@ -2133,17 +2565,7 @@ fn imdb_top_list(media_type: &str, genre: &str) -> Result<Vec<SuggestItem>, Stri
         "query": query,
         "variables": { "first": 100, "types": types, "genres": genres, "minVotes": min_votes }
     });
-    let resp = agent()
-        .post("https://caching.graphql.imdb.com/")
-        .set("content-type", "application/json")
-        .set("accept", "application/graphql+json, application/json")
-        .set("origin", "https://www.imdb.com")
-        .set("referer", "https://www.imdb.com/")
-        .set("x-imdb-client-name", "imdb-web-next")
-        .set("x-imdb-user-language", "en-US")
-        .set("x-imdb-user-country", "US")
-        .send_json(&payload)
-        .map_err(|e| e.to_string())?;
+    let resp = post_json_validated(IMDB_GRAPHQL_URL, &payload, &IMDB_GRAPHQL_HEADERS)?;
     let body = read_text_response(resp)?;
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("IMDb top-list parse: {e}"))?;
@@ -2202,17 +2624,7 @@ fn imdb_rating(tt_id: &str) -> Result<(f64, i64), String> {
         "query": query,
         "variables": { "id": tt_id }
     });
-    let resp = agent()
-        .post("https://caching.graphql.imdb.com/")
-        .set("content-type", "application/json")
-        .set("accept", "application/graphql+json, application/json")
-        .set("origin", "https://www.imdb.com")
-        .set("referer", "https://www.imdb.com/")
-        .set("x-imdb-client-name", "imdb-web-next")
-        .set("x-imdb-user-language", "en-US")
-        .set("x-imdb-user-country", "US")
-        .send_json(&payload)
-        .map_err(|e| e.to_string())?;
+    let resp = post_json_validated(IMDB_GRAPHQL_URL, &payload, &IMDB_GRAPHQL_HEADERS)?;
     let body = read_text_response(resp)?;
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("IMDb GraphQL parse: {e}"))?;
@@ -2669,15 +3081,13 @@ fn ui_filmography(person: &PersonFilmography) -> Vec<FilmographyItem> {
 }
 
 fn ui_gallery(images: Arc<[DecodedGalleryImage]>, caption: &str) -> Vec<GalleryImage> {
+    // Pixels were decoded and resized on a worker thread; wrapping them in a
+    // Slint image here is a reference-count handoff, not a re-decode.
     images
         .iter()
-        .filter_map(|source| {
-            slint::Image::load_from_data(&source.encoded, Some("jpg"))
-                .ok()
-                .map(|source| GalleryImage {
-                    source,
-                    caption: SharedString::from(caption),
-                })
+        .map(|source| GalleryImage {
+            source: slint::Image::from_rgb8(source.pixels.clone()),
+            caption: SharedString::from(caption),
         })
         .collect()
 }
@@ -3011,9 +3421,12 @@ fn fetch_all_scores(
             ),
         }
     };
+    // Single warm credential check for both the credits gate and the
+    // streaming default message (the original code checked twice).
+    let tmdb_credential_ok = tmdb_api_key().is_ok();
     let tmdb_result = if cancelled() {
         Err("TMDB: request cancelled".to_string())
-    } else if tmdb_api_key().is_ok() {
+    } else if tmdb_credential_ok {
         tmdb_title_credits(tt_id, media_type)
     } else {
         Err("Add TMDB credential in Help > TMDB Settings to load streaming platforms.".to_string())
@@ -3025,7 +3438,7 @@ fn fetch_all_scores(
     let (lb_score, lb_detail, mut director, mut cast) = lb_result;
     let mut images = Vec::new();
     let mut summary = String::new();
-    let mut streaming = if tmdb_api_key().is_ok() {
+    let mut streaming = if tmdb_credential_ok {
         "Streaming provider lookup unavailable for this title.".to_string()
     } else {
         "Add TMDB credential in Help > TMDB Settings to load streaming platforms.".to_string()
@@ -3108,20 +3521,14 @@ fn clear_topic_ui(
     }));
 }
 
+// Topic cache entries never retain decoded gallery pixels: 40 cached topics
+// times six full-size images would pin hundreds of megabytes. Galleries are
+// resumed from the on-disk image cache through worker jobs on every open, so
+// only the visible topic holds pixel buffers.
 #[derive(Clone)]
 enum CachedTopic {
-    Title {
-        scores: AllScores,
-        gallery_images: Arc<[DecodedGalleryImage]>,
-        gallery_complete: bool,
-        revision: u64,
-    },
-    Person {
-        filmography: PersonFilmography,
-        gallery_images: Arc<[DecodedGalleryImage]>,
-        gallery_complete: bool,
-        revision: u64,
-    },
+    Title { scores: AllScores, revision: u64 },
+    Person { filmography: PersonFilmography, revision: u64 },
 }
 
 fn topic_cache_key(item: &SuggestItem) -> String {
@@ -3182,34 +3589,15 @@ fn cached_topic_revision(topic: &CachedTopic) -> u64 {
     }
 }
 
-fn merge_gallery_images(
-    left: &[DecodedGalleryImage],
-    right: &[DecodedGalleryImage],
-) -> Arc<[DecodedGalleryImage]> {
-    let mut images = Vec::new();
-    for image in left.iter().chain(right) {
-        if !images.iter().any(|existing: &DecodedGalleryImage| {
-            existing.encoded.as_ref() == image.encoded.as_ref()
-        }) {
-            images.push(image.clone());
-        }
-    }
-    images.into()
-}
-
 fn merge_cached_topic(existing: CachedTopic, incoming: CachedTopic) -> CachedTopic {
     match (existing, incoming) {
         (
             CachedTopic::Person {
                 filmography: old_filmography,
-                gallery_images: old_images,
-                gallery_complete: old_complete,
                 revision: old_revision,
             },
             CachedTopic::Person {
                 filmography: new_filmography,
-                gallery_images: new_images,
-                gallery_complete: new_complete,
                 revision: new_revision,
             },
         ) => CachedTopic::Person {
@@ -3218,21 +3606,15 @@ fn merge_cached_topic(existing: CachedTopic, incoming: CachedTopic) -> CachedTop
             } else {
                 old_filmography
             },
-            gallery_images: merge_gallery_images(&old_images, &new_images),
-            gallery_complete: old_complete || new_complete,
             revision: old_revision.max(new_revision),
         },
         (
             CachedTopic::Title {
                 scores: old_scores,
-                gallery_images: old_images,
-                gallery_complete: old_complete,
                 revision: old_revision,
             },
             CachedTopic::Title {
                 scores: new_scores,
-                gallery_images: new_images,
-                gallery_complete: new_complete,
                 revision: new_revision,
             },
         ) => CachedTopic::Title {
@@ -3241,8 +3623,6 @@ fn merge_cached_topic(existing: CachedTopic, incoming: CachedTopic) -> CachedTop
             } else {
                 old_scores
             },
-            gallery_images: merge_gallery_images(&old_images, &new_images),
-            gallery_complete: old_complete || new_complete,
             revision: old_revision.max(new_revision),
         },
         (_, incoming) => incoming,
@@ -3253,8 +3633,18 @@ fn insert_cached_topic(
     cache: &Arc<Mutex<BoundedCache<String, CachedTopic>>>,
     key: String,
     incoming: CachedTopic,
+    cancellation: Option<(&AtomicU64, u64)>,
 ) {
     let mut cache = cache.lock().unwrap();
+    // Re-check the generation under the cache lock: a job superseded while
+    // its fetch was running — or a credential invalidation that bumped the
+    // generation after the cache was cleared — must not write stale data
+    // back into the cache.
+    if cancellation
+        .is_some_and(|(generation, expected)| !request_is_current(generation, expected))
+    {
+        return;
+    }
     let incoming_revision = cached_topic_revision(&incoming);
     let merged = match cache.get_cloned(&key) {
         Some(existing) => merge_cached_topic(existing, incoming),
@@ -3264,100 +3654,55 @@ fn insert_cached_topic(
     cache.insert(key, merged);
 }
 
-fn cached_topic_gallery_complete(topic: &CachedTopic) -> bool {
-    match topic {
-        CachedTopic::Person {
-            gallery_complete, ..
-        }
-        | CachedTopic::Title {
-            gallery_complete, ..
-        } => *gallery_complete,
+/// Bounded gallery descriptor: only the image URL list and the subject
+/// caption. Extracted from a cached topic so the worker closure never
+/// retains the full filmography/scores payload.
+struct GalleryDescriptor {
+    urls: Vec<String>,
+    subject: String,
+}
+
+fn gallery_descriptor(cached: &CachedTopic, caption: &str) -> GalleryDescriptor {
+    match cached {
+        CachedTopic::Person { filmography, .. } => GalleryDescriptor {
+            urls: filmography.images.clone(),
+            subject: filmography.name.clone(),
+        },
+        CachedTopic::Title { scores, .. } => GalleryDescriptor {
+            urls: scores.images.clone(),
+            subject: caption.to_string(),
+        },
     }
 }
 
 fn queue_cached_topic_gallery(
     ui_weak: slint::Weak<AppWindow>,
-    cached: CachedTopic,
-    cache_key: String,
-    topic_cache: Arc<Mutex<BoundedCache<String, CachedTopic>>>,
+    gallery: GalleryDescriptor,
     topic_generation: Arc<AtomicU64>,
     generation: u64,
-    caption: String,
 ) -> bool {
+    // Gallery pixels are never retained in the topic cache; every open
+    // resumes them from the on-disk image cache through a worker job.
     let failure_generation = topic_generation.clone();
     let queue_ui = ui_weak.clone();
     let queued_generation = topic_generation.clone();
-    let queued = match cached {
-        CachedTopic::Person {
-            gallery_complete: true,
-            ..
-        } => return true,
-        CachedTopic::Person {
-            filmography,
-            gallery_complete: false,
-            ..
-        } => spawn_worker_job(Some((queued_generation, generation)), move || {
-            let result =
-                download_gallery(&filmography.images, Some((&topic_generation, generation)));
-            insert_cached_topic(
-                &topic_cache,
-                cache_key.clone(),
-                CachedTopic::Person {
-                    filmography: filmography.clone(),
-                    gallery_images: result.images.clone(),
-                    gallery_complete: result.complete,
-                    revision: generation,
-                },
-            );
-            let gallery_status = result.status_message();
-            let gallery_images = result.images.clone();
-            invoke_event_loop_or_report("background topic completion", move || {
-                if !request_is_current(&topic_generation, generation) {
-                    return;
-                }
-                let Some(ui) = ui_weak.upgrade() else { return };
-                ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-                    gallery_images,
-                    &filmography.name,
-                )))));
-                ui.set_status_text(SharedString::from(gallery_status));
-            });
-        }),
-        CachedTopic::Title {
-            gallery_complete: true,
-            ..
-        } => return true,
-        CachedTopic::Title {
-            scores,
-            gallery_complete: false,
-            ..
-        } => spawn_worker_job(Some((queued_generation, generation)), move || {
-            let result = download_gallery(&scores.images, Some((&topic_generation, generation)));
-            insert_cached_topic(
-                &topic_cache,
-                cache_key.clone(),
-                CachedTopic::Title {
-                    scores: scores.clone(),
-                    gallery_images: result.images.clone(),
-                    gallery_complete: result.complete,
-                    revision: generation,
-                },
-            );
-            let gallery_status = result.status_message();
-            let gallery_images = result.images.clone();
-            invoke_event_loop_or_report("background topic completion", move || {
-                if !request_is_current(&topic_generation, generation) {
-                    return;
-                }
-                let Some(ui) = ui_weak.upgrade() else { return };
-                ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
-                    gallery_images,
-                    &caption,
-                )))));
-                ui.set_status_text(SharedString::from(gallery_status));
-            });
-        }),
-    };
+    let GalleryDescriptor { urls, subject } = gallery;
+    let queued = spawn_worker_job(Some((queued_generation, generation)), move || {
+        let result = download_gallery(&urls, Some((&topic_generation, generation)));
+        let gallery_status = result.status_message();
+        let gallery_images = result.images.clone();
+        invoke_event_loop_or_report("background topic completion", move || {
+            if !request_is_current(&topic_generation, generation) {
+                return;
+            }
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
+                gallery_images,
+                &subject,
+            )))));
+            ui.set_status_text(SharedString::from(gallery_status));
+        });
+    });
     if !queued {
         report_worker_queue_full(
             &queue_ui,
@@ -3388,39 +3733,25 @@ fn load_topic(
     let cache_key = topic_cache_key(&item);
     let cached = topic_cache.lock().unwrap().get_cloned(&cache_key);
     if let Some(cached) = cached {
-        let gallery_complete = cached_topic_gallery_complete(&cached);
-        match cached.clone() {
-            CachedTopic::Person {
-                filmography,
-                gallery_images,
-                ..
-            } => {
-                apply_person_topic(&ui, filmography, gallery_images);
+        // Extract the bounded gallery descriptor first: the worker closure
+        // retains only the URL list and subject, and the cached topic can be
+        // moved into the UI application instead of cloned a second time.
+        let gallery = gallery_descriptor(&cached, &item.title);
+        match cached {
+            CachedTopic::Person { filmography, .. } => {
+                apply_person_topic(&ui, filmography, Arc::from([]));
             }
-            CachedTopic::Title {
-                scores,
-                gallery_images,
-                ..
-            } => {
-                apply_title_topic(&ui, scores, gallery_images, &item.title);
+            CachedTopic::Title { scores, .. } => {
+                apply_title_topic(&ui, scores, Arc::from([]), &item.title);
             }
         }
         ui.set_loading(false);
-        if gallery_complete {
-            ui.set_status_text(SharedString::from("Loaded from cache"));
-        } else {
-            ui.set_status_text(SharedString::from("Details loaded; resuming gallery..."));
-            drop(ui);
-            queue_cached_topic_gallery(
-                ui_weak.clone(),
-                cached,
-                cache_key,
-                topic_cache,
-                topic_generation,
-                generation,
-                item.title,
-            );
-        }
+        // Scores/filmography apply instantly from the cache; the gallery is
+        // always resumed from the on-disk image cache on a worker so decoded
+        // pixels are never retained in the long-lived topic cache.
+        ui.set_status_text(SharedString::from("Loaded from cache; loading gallery..."));
+        drop(ui);
+        queue_cached_topic_gallery(ui_weak.clone(), gallery, topic_generation, generation);
         return;
     }
     drop(ui);
@@ -3454,10 +3785,9 @@ fn load_topic(
                 cache_key.clone(),
                 CachedTopic::Person {
                     filmography: f.clone(),
-                    gallery_images: Arc::from([]),
-                    gallery_complete: false,
                     revision: generation,
                 },
+                Some((&topic_generation, generation)),
             );
             if !request_is_current(&topic_generation, generation) {
                 return;
@@ -3475,19 +3805,19 @@ fn load_topic(
                 ui.set_status_text(SharedString::from("Details loaded; loading gallery..."));
             });
 
-            let gallery_result = download_gallery(&f.images, Some((&topic_generation, generation)));
-            insert_cached_topic(
-                &topic_cache,
-                cache_key.clone(),
-                CachedTopic::Person {
-                    filmography: f.clone(),
-                    gallery_images: gallery_result.images.clone(),
-                    gallery_complete: gallery_result.complete,
-                    revision: generation,
-                },
-            );
+            // Bounded gallery descriptor: the full filmography is dropped
+            // before the gallery phase so only the URL list and caption stay
+            // resident during image I/O and decoding.
+            let gallery = GalleryDescriptor {
+                urls: f.images.clone(),
+                subject: f.name.clone(),
+            };
+            drop(f);
+            let gallery_result =
+                download_gallery(&gallery.urls, Some((&topic_generation, generation)));
             let gallery_status = gallery_result.status_message();
             let gallery_images = gallery_result.images.clone();
+            let subject = gallery.subject;
             let gallery_ui = ui_weak.clone();
             let gallery_generation = topic_generation.clone();
             invoke_event_loop_or_report("background topic completion", move || {
@@ -3499,7 +3829,7 @@ fn load_topic(
                 };
                 ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
                     gallery_images,
-                    &f.name,
+                    &subject,
                 )))));
                 ui.set_status_text(SharedString::from(gallery_status));
             });
@@ -3516,10 +3846,9 @@ fn load_topic(
                 cache_key.clone(),
                 CachedTopic::Title {
                     scores: scores.clone(),
-                    gallery_images: Arc::from([]),
-                    gallery_complete: false,
                     revision: generation,
                 },
+                Some((&topic_generation, generation)),
             );
             if !request_is_current(&topic_generation, generation) {
                 return;
@@ -3539,20 +3868,18 @@ fn load_topic(
                 ui.set_status_text(SharedString::from("Ratings loaded; loading gallery..."));
             });
 
+            // Bounded gallery descriptor: the full scores payload is dropped
+            // before the gallery phase (as in the person branch).
+            let gallery = GalleryDescriptor {
+                urls: scores.images.clone(),
+                subject: gallery_caption,
+            };
+            drop(scores);
             let gallery_result =
-                download_gallery(&scores.images, Some((&topic_generation, generation)));
-            insert_cached_topic(
-                &topic_cache,
-                cache_key.clone(),
-                CachedTopic::Title {
-                    scores: scores.clone(),
-                    gallery_images: gallery_result.images.clone(),
-                    gallery_complete: gallery_result.complete,
-                    revision: generation,
-                },
-            );
+                download_gallery(&gallery.urls, Some((&topic_generation, generation)));
             let gallery_status = gallery_result.status_message();
             let gallery_images = gallery_result.images.clone();
+            let subject = gallery.subject;
             let gallery_ui = ui_weak.clone();
             let gallery_generation = topic_generation.clone();
             invoke_event_loop_or_report("background topic completion", move || {
@@ -3564,7 +3891,7 @@ fn load_topic(
                 };
                 ui.set_gallery_images(ModelRc::from(Rc::new(VecModel::from(ui_gallery(
                     gallery_images,
-                    &gallery_caption,
+                    &subject,
                 )))));
                 ui.set_status_text(SharedString::from(gallery_status));
             });
@@ -3656,7 +3983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(|s| s == "--search-test").unwrap_or(false) {
         let query = args.get(1).map(|s| s.as_str()).unwrap_or("star wars");
         let mode = args.get(2).map(|s| s.as_str()).unwrap_or("movie");
-        let items = imdb_search(query, mode)?;
+        let items = imdb_search_merged(query, mode)?;
         println!("{mode} candidates for {query:?}: {}", items.len());
         for (index, item) in items.iter().enumerate() {
             println!(
@@ -3677,7 +4004,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let items = if mode == "person" {
             tmdb_person_search(query)?
         } else {
-            imdb_search(query, mode)?
+            imdb_search_merged(query, mode)?
         };
         if items.is_empty() {
             println!("no {mode} candidates for {query:?}");
@@ -3751,7 +4078,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SharedString::from("Person"),
     ]))));
     ui.set_search_mode(SharedString::from("movie"));
-    ui.set_tmdb_configured(tmdb_api_key().is_ok());
+    // Non-blocking startup: initialize from the cached state and let a
+    // worker perform the authoritative keyring read, published via the
+    // event loop, so a slow secret service cannot stall app launch.
+    ui.set_tmdb_configured(tmdb_credential_quick() == Some(true));
+    let ui_credential_probe = ui.as_weak();
+    // Sequence captured before the probe: a credential action that lands
+    // while the probe runs owns the published state instead.
+    let probe_seq = CREDENTIAL_OP_SEQ.load(Ordering::SeqCst);
+    spawn_worker_job(None, move || {
+        let configured = tmdb_api_key().is_ok();
+        if CREDENTIAL_OP_SEQ.load(Ordering::SeqCst) != probe_seq {
+            return;
+        }
+        invoke_event_loop_or_report("TMDB credential probe", move || {
+            // Re-check at publish time: a credential action may have landed
+            // while this callback was queued.
+            if CREDENTIAL_OP_SEQ.load(Ordering::SeqCst) != probe_seq {
+                return;
+            }
+            if let Some(ui) = ui_credential_probe.upgrade() {
+                ui.set_tmdb_configured(configured);
+            }
+        });
+    });
     ui.set_candidates(ModelRc::from(Rc::new(VecModel::from(
         Vec::<Candidate>::new(),
     ))));
@@ -3832,12 +4182,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
-            let generation = request_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let mode = mode.to_string();
+            let cache_key = format!("{}:{}", mode, query.trim().to_lowercase());
+            // Duplicate submissions of the current in-flight search are
+            // ignored: re-running would cancel the pending result through the
+            // generation bump and pay for the same network round trip twice.
+            // A submission whose holder is already stale (e.g. A -> B -> A)
+            // is allowed through; acquire allocates the generation itself so
+            // the map token and the job generation can never desync.
+            let Some((in_flight, generation)) =
+                SearchInFlightGuard::acquire(&cache_key, &request_generation)
+            else {
+                return;
+            };
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_results_title(SharedString::from("Results"));
             }
-            let cache_key = format!("{}:{}", mode, query.trim().to_lowercase());
             if let Some(items) = search_results_cache.lock().unwrap().get_cloned(&cache_key) {
                 if let Some(ui) = ui_weak.upgrade() {
                     *suggest_cache.lock().unwrap() = items.clone();
@@ -3852,7 +4212,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
-            if mode == "person" && tmdb_api_key().is_err() {
+            // Quick, non-blocking credential check: keyring IPC must not run
+            // on the UI thread. `None` means "not loaded yet" — the worker
+            // performs the authoritative read and reports a missing
+            // credential through the normal search-error path.
+            if mode == "person" && tmdb_credential_quick() == Some(false) {
                 ui_weak
                     .upgrade()
                     .expect("AppWindow gone")
@@ -3877,12 +4241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let favorites = favorites.clone();
             let queued_generation = request_generation.clone();
             if !spawn_worker_job(Some((queued_generation, generation)), move || {
+                let _in_flight = in_flight;
                 let result = if mode == "person" {
                     tmdb_person_search(&query)
                 } else {
-                    imdb_search(&query, &mode).or_else(|_| {
-                        imdb_suggest(&query).map(|items| filter_by_mode(&items, &mode))
-                    })
+                    imdb_search_merged(&query, &mode)
                 };
                 invoke_event_loop_or_report("background topic completion", move || {
                     if request_generation.load(Ordering::SeqCst) != generation {
@@ -3891,16 +4254,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(ui) = ui.upgrade() else { return };
                     match result {
                         Ok(items) => {
-                            search_results_cache
-                                .lock()
-                                .unwrap()
-                                .insert(cache_key, items.clone());
+                            // Re-check the generation under the cache locks,
+                            // taking them in the order credential
+                            // invalidation clears them (search, then person):
+                            // a superseded result can never repopulate a
+                            // cache that was cleared after this check began.
+                            let mut cache = search_results_cache.lock().unwrap();
+                            if request_generation.load(Ordering::SeqCst) != generation {
+                                return;
+                            }
+                            cache.insert(cache_key, items.clone());
                             if mode == "person" {
                                 let mut lookup = person_lookup_cache.lock().unwrap();
                                 for item in &items {
                                     lookup.insert(item.title.trim().to_lowercase(), item.clone());
                                 }
                             }
+                            drop(cache);
                             *suggest_cache.lock().unwrap() = items.clone();
                             publish_search_results(
                                 &ui,
@@ -3993,10 +4363,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(ui) = ui.upgrade() else { return };
                     match result {
                         Ok(items) => {
-                            search_results_cache
-                                .lock()
-                                .unwrap()
-                                .insert(cache_key, items.clone());
+                            // Generation re-check under the cache lock, as in
+                            // on_search: a superseded result must not
+                            // repopulate a cache that credential
+                            // invalidation just cleared.
+                            let mut cache = search_results_cache.lock().unwrap();
+                            if request_generation.load(Ordering::SeqCst) != generation {
+                                return;
+                            }
+                            cache.insert(cache_key, items.clone());
+                            drop(cache);
                             *suggest_cache.lock().unwrap() = items.clone();
                             publish_search_results(
                                 &ui,
@@ -4820,68 +5196,173 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let ui_weak = ui.as_weak();
-        let search_results_cache = search_results_cache.clone();
-        let person_lookup_cache = person_lookup_cache.clone();
-        let topic_cache = topic_cache.clone();
-        let request_generation = request_generation.clone();
-        let topic_generation = topic_generation.clone();
+        // Keyring IPC runs on a worker thread: a slow or unreachable secret
+        // service must not stall the UI event loop.
         ui.on_save_tmdb_key(move |key| {
-            let ui = ui_weak.upgrade().expect("AppWindow gone");
-            match save_tmdb_api_key(key.as_str()) {
-                Ok(()) => {
-                    search_results_cache.lock().unwrap().clear();
-                    person_lookup_cache.lock().unwrap().clear();
-                    topic_cache.lock().unwrap().clear();
-                    request_generation.fetch_add(1, Ordering::SeqCst);
-                    topic_generation.fetch_add(1, Ordering::SeqCst);
-                    ui.set_tmdb_key_input(SharedString::from(""));
-                    ui.set_tmdb_configured(true);
-                    ui.set_loading(false);
-                    ui.set_tmdb_settings_status(SharedString::from(
-                        "Credential saved securely. You can close this dialog.",
-                    ));
-                    ui.set_status_text(SharedString::from(
-                        "TMDB credential saved securely in the system keyring",
-                    ));
+            let key = key.to_string();
+            let ui_save = ui_weak.clone();
+            // Sequence assigned at click time; the worker drops the operation
+            // if a newer credential action superseded it.
+            let op_seq = CREDENTIAL_OP_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            let queued = spawn_worker_job(None, move || {
+                // Serialize credential mutations and drop stale ones: only
+                // the most recent user action may reach the keyring.
+                let _credential_order =
+                    CREDENTIAL_OP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+                if CREDENTIAL_OP_SEQ.load(Ordering::SeqCst) != op_seq {
+                    return;
                 }
-                Err(e) => {
-                    ui.set_tmdb_settings_status(SharedString::from(&e));
-                    ui.set_status_text(SharedString::from(&e));
+                // This operation executed: it owns the UI publication until
+                // a newer admitted action takes over.
+                CREDENTIAL_OP_LATEST.store(op_seq, Ordering::SeqCst);
+                match save_tmdb_api_key(&key) {
+                    Ok(()) => {
+                        // Cached results are credential-independent: the API
+                        // key authenticates requests, it does not change the
+                        // data. So no cache clearing or request-generation
+                        // bump is needed here — in-flight searches stay valid
+                        // and publish normally. Only the credential slot is
+                        // invalidated (inside save_tmdb_api_key).
+                        // Publish gate: a newer ADMITTED credential action
+                        // owns the UI state; a rejected newer click never
+                        // stores its sequence, so this publish survives.
+                        if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                            return;
+                        }
+                        invoke_event_loop_or_report("TMDB credential save", move || {
+                            if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                                return;
+                            }
+                            if let Some(ui) = ui_save.upgrade() {
+                                ui.set_tmdb_key_input(SharedString::from(""));
+                                ui.set_tmdb_configured(true);
+                                ui.set_loading(false);
+                                ui.set_tmdb_settings_status(SharedString::from(
+                                    "Credential saved securely. You can close this dialog.",
+                                ));
+                                ui.set_status_text(SharedString::from(
+                                    "TMDB credential saved securely in the system keyring",
+                                ));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                            return;
+                        }
+                        invoke_event_loop_or_report("TMDB credential save", move || {
+                            if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                                return;
+                            }
+                            if let Some(ui) = ui_save.upgrade() {
+                                ui.set_tmdb_settings_status(SharedString::from(&e));
+                                ui.set_status_text(SharedString::from(&e));
+                            }
+                        });
+                    }
                 }
+            });
+            if !queued
+                && let Some(ui) = ui_weak.upgrade()
+            {
+                ui.set_tmdb_settings_status(SharedString::from(
+                    "Could not save the credential: the background work queue is full. Try again.",
+                ));
             }
         });
     }
 
     {
         let ui_weak = ui.as_weak();
-        let search_results_cache = search_results_cache.clone();
-        let person_lookup_cache = person_lookup_cache.clone();
-        let topic_cache = topic_cache.clone();
-        let request_generation = request_generation.clone();
-        let topic_generation = topic_generation.clone();
+        // Keyring IPC runs on a worker thread: a slow or unreachable secret
+        // service must not stall the UI event loop.
         ui.on_clear_tmdb_key(move || {
-            let ui = ui_weak.upgrade().expect("AppWindow gone");
-            match clear_tmdb_api_key() {
-                Ok(()) => {
-                    search_results_cache.lock().unwrap().clear();
-                    person_lookup_cache.lock().unwrap().clear();
-                    topic_cache.lock().unwrap().clear();
-                    request_generation.fetch_add(1, Ordering::SeqCst);
-                    topic_generation.fetch_add(1, Ordering::SeqCst);
-                    ui.set_tmdb_key_input(SharedString::from(""));
-                    ui.set_tmdb_configured(tmdb_api_key().is_ok());
-                    ui.set_loading(false);
-                    ui.set_tmdb_settings_status(SharedString::from(
-                        "Saved credential removed from the system keyring.",
-                    ));
-                    ui.set_status_text(SharedString::from(
-                        "Saved TMDB credential removed from the system keyring",
-                    ));
+            let ui_clear = ui_weak.clone();
+            // Sequence assigned at click time; the worker drops the operation
+            // if a newer credential action superseded it.
+            let op_seq = CREDENTIAL_OP_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            let queued = spawn_worker_job(None, move || {
+                // Serialize credential mutations and drop stale ones: only
+                // the most recent user action may reach the keyring. The
+                // lock is released before resolving the configured state:
+                // tmdb_api_key takes the same lock itself (std Mutex is not
+                // reentrant), and operations queue their publishes in order,
+                // so the final UI state always reflects the newest action.
+                let mutation = {
+                    let _credential_order =
+                        CREDENTIAL_OP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+                    if CREDENTIAL_OP_SEQ.load(Ordering::SeqCst) != op_seq {
+                        return;
+                    }
+                    // This operation executed: it owns the UI publication
+                    // until a newer admitted action takes over.
+                    CREDENTIAL_OP_LATEST.store(op_seq, Ordering::SeqCst);
+                    clear_tmdb_api_key()
+                };
+                match mutation {
+                    Ok(()) => {
+                        // Cached results are credential-independent: the API
+                        // key authenticates requests, it does not change the
+                        // data. So no cache clearing or request-generation
+                        // bump is needed here — in-flight searches stay valid
+                        // and publish normally. Only the credential slot is
+                        // invalidated (inside clear_tmdb_api_key).
+                        // Revocation barrier: wait for requests that
+                        // snapshotted an earlier key to finish transmitting
+                        // before reporting success, so a cleared credential
+                        // cannot be sent by an older in-flight request.
+                        wait_credential_readers_drained();
+                        // Publish gate: a newer ADMITTED credential action
+                        // owns the UI state; a rejected newer click never
+                        // stores its sequence, so this publish survives.
+                        // Checked before the resolve so a superseded
+                        // operation skips the keyring read entirely.
+                        if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                            return;
+                        }
+                        // Resolve the configured state on the worker thread;
+                        // the credential cache was just invalidated, so this
+                        // performs the authoritative keyring read off the UI.
+                        let configured = tmdb_api_key().is_ok();
+                        invoke_event_loop_or_report("TMDB credential clear", move || {
+                            if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                                return;
+                            }
+                            if let Some(ui) = ui_clear.upgrade() {
+                                ui.set_tmdb_key_input(SharedString::from(""));
+                                ui.set_tmdb_configured(configured);
+                                ui.set_loading(false);
+                                ui.set_tmdb_settings_status(SharedString::from(
+                                    "Saved credential removed from the system keyring.",
+                                ));
+                                ui.set_status_text(SharedString::from(
+                                    "Saved TMDB credential removed from the system keyring",
+                                ));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                            return;
+                        }
+                        invoke_event_loop_or_report("TMDB credential clear", move || {
+                            if CREDENTIAL_OP_LATEST.load(Ordering::SeqCst) != op_seq {
+                                return;
+                            }
+                            if let Some(ui) = ui_clear.upgrade() {
+                                ui.set_tmdb_settings_status(SharedString::from(&e));
+                                ui.set_status_text(SharedString::from(&e));
+                            }
+                        });
+                    }
                 }
-                Err(e) => {
-                    ui.set_tmdb_settings_status(SharedString::from(&e));
-                    ui.set_status_text(SharedString::from(&e));
-                }
+            });
+            if !queued
+                && let Some(ui) = ui_weak.upgrade()
+            {
+                ui.set_tmdb_settings_status(SharedString::from(
+                    "Could not remove the credential: the background work queue is full. Try again.",
+                ));
             }
         });
     }
@@ -5503,7 +5984,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_cache_remains_resumable_when_gallery_is_cancelled() {
+    fn metadata_cache_keeps_gallery_urls_for_resumption() {
         let filmography = PersonFilmography {
             name: "Person".to_string(),
             department: String::new(),
@@ -5513,27 +5994,43 @@ mod tests {
             images: vec!["https://example.invalid/image.jpg".to_string()],
             ready_rows: Vec::new(),
         };
-        let incomplete = CachedTopic::Person {
-            filmography: filmography.clone(),
-            gallery_images: Arc::from([]),
-            gallery_complete: false,
-            revision: 1,
-        };
-        assert!(!cached_topic_gallery_complete(&incomplete));
         let mut cache = BoundedCache::new(2);
-        cache.insert("person:1", incomplete);
         cache.insert(
             "person:1",
             CachedTopic::Person {
-                filmography,
-                gallery_images: Arc::from([]),
-                gallery_complete: true,
-                revision: 2,
+                filmography: filmography.clone(),
+                revision: 1,
             },
         );
-        assert!(cached_topic_gallery_complete(
-            &cache.get_cloned(&"person:1").unwrap()
-        ));
+        // The cached entry keeps the gallery image URLs, so reopening the
+        // topic can resume the gallery from the on-disk cache even if a
+        // previous gallery download was cancelled.
+        let cached = cache.get_cloned(&"person:1").unwrap();
+        match &cached {
+            CachedTopic::Person { filmography, .. } => {
+                assert_eq!(filmography.images.len(), 1);
+            }
+            CachedTopic::Title { .. } => unreachable!(),
+        }
+        // A stale (lower-revision) entry cannot replace the newer metadata.
+        let stale = CachedTopic::Person {
+            filmography: PersonFilmography {
+                name: "Stale".to_string(),
+                ..filmography.clone()
+            },
+            revision: 0,
+        };
+        let merged = merge_cached_topic(cached, stale);
+        match merged {
+            CachedTopic::Person {
+                filmography,
+                revision,
+            } => {
+                assert_eq!(revision, 1);
+                assert_eq!(filmography.name, "Person");
+            }
+            CachedTopic::Title { .. } => unreachable!(),
+        }
     }
     #[test]
     fn stale_topic_completion_does_not_update_current_heart() {
@@ -5573,35 +6070,30 @@ mod tests {
     }
 
     #[test]
-    fn older_gallery_request_cannot_downgrade_complete_entry() {
-        let complete = CachedTopic::Person {
-            filmography: PersonFilmography {
-                name: "Person".into(),
-                department: String::new(),
-                biography: String::new(),
-                cast: Vec::new(),
-                directed: Vec::new(),
-                images: Vec::new(),
-                ready_rows: Vec::new(),
-            },
-            gallery_images: Arc::from([DecodedGalleryImage {
-                encoded: Arc::from([1, 2, 3]),
-            }]),
-            gallery_complete: true,
+    fn older_topic_request_cannot_downgrade_newer_entry() {
+        let filmography = |name: &str| PersonFilmography {
+            name: name.into(),
+            department: String::new(),
+            biography: String::new(),
+            cast: Vec::new(),
+            directed: Vec::new(),
+            images: Vec::new(),
+            ready_rows: Vec::new(),
+        };
+        let newer = CachedTopic::Person {
+            filmography: filmography("Newer"),
             revision: 8,
         };
-        let older_partial = CachedTopic::Person {
-            filmography: match &complete {
-                CachedTopic::Person { filmography, .. } => filmography.clone(),
-                CachedTopic::Title { .. } => unreachable!(),
-            },
-            gallery_images: Arc::from([]),
-            gallery_complete: false,
+        let older = CachedTopic::Person {
+            filmography: filmography("Older"),
             revision: 7,
         };
-        let merged = merge_cached_topic(complete, older_partial);
-        assert!(cached_topic_gallery_complete(&merged));
+        let merged = merge_cached_topic(newer, older);
         assert_eq!(cached_topic_revision(&merged), 8);
+        match merged {
+            CachedTopic::Person { filmography, .. } => assert_eq!(filmography.name, "Newer"),
+            CachedTopic::Title { .. } => unreachable!(),
+        }
     }
 
     #[test]
@@ -5675,6 +6167,27 @@ mod tests {
         let ranked = imdb_top_list_query(false);
         assert!(ranked.contains("sortBy:USER_RATING,sortOrder:DESC"));
         assert!(ranked.contains("aggregateRatingRange"));
+    }
+
+    #[test]
+    fn merged_search_puts_relevant_matches_first_and_dedupes() {
+        let item = |id: &str, title: &str| SuggestItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            year: String::new(),
+            actors: String::new(),
+            media_type: "movie".to_string(),
+            ranked: true,
+        };
+        // Suggest (query-relevant) matches come first; GraphQL-only additions
+        // are appended; duplicates by id keep the first (relevant) copy.
+        let relevant = vec![item("tt1", "Dependent"), item("tt2", "Dependent's Day")];
+        let popular = vec![item("tt2", "Dependent's Day"), item("tt3", "Other Popular One")];
+        let merged = merge_search_items(relevant, popular);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "tt1");
+        assert_eq!(merged[1].id, "tt2");
+        assert_eq!(merged[2].id, "tt3");
     }
 
     #[test]

@@ -231,7 +231,7 @@ def install_package(prefix_fd, binary, icon, expected_uid, executable):
         "Terminal=false\n"
         "Categories=AudioVideo;Video;\n"
         "Keywords=movies;tv;ratings;imdb;rottentomatoes;metacritic;letterboxd;\n"
-        "StartupNotify=true\n"
+        "StartupNotify=false\n"
         "StartupWMClass=movie-grader\n"
     ).encode()
     install_file(
